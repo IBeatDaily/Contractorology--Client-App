@@ -298,17 +298,9 @@ struct PrimaryButtonStyle: ButtonStyle {
     var compact = false
     var fill: Color = Brand.primaryFill
     var text: Color = Brand.primaryText
-    @Environment(\.isEnabled) private var isEnabled
 
     func makeBody(configuration: Configuration) -> some View {
-        configuration.label
-            .font(.headline)
-            .frame(maxWidth: compact ? nil : .infinity)
-            .padding(.vertical, 14)
-            .padding(.horizontal, compact ? 24 : 16)
-            .foregroundStyle(text)
-            .background(RoundedRectangle(cornerRadius: 12).fill(fill))
-            .opacity(isEnabled ? (configuration.isPressed ? 0.8 : 1) : 0.5)
+        BrandButtonBody(configuration: configuration, compact: compact, fill: fill, text: text)
     }
 }
 
@@ -317,7 +309,28 @@ struct LimeButtonStyle: ButtonStyle {
     var compact = false
 
     func makeBody(configuration: Configuration) -> some View {
-        PrimaryButtonStyle(compact: compact, fill: Brand.lime, text: Brand.navy).makeBody(configuration: configuration)
+        BrandButtonBody(configuration: configuration, compact: compact, fill: Brand.lime, text: Brand.navy)
+    }
+}
+
+/// Shared look for the brand buttons. It's a View so it can read whether the button is enabled.
+private struct BrandButtonBody: View {
+    let configuration: ButtonStyleConfiguration
+    let compact: Bool
+    let fill: Color
+    let text: Color
+
+    @Environment(\.isEnabled) private var isEnabled
+
+    var body: some View {
+        configuration.label
+            .font(.headline)
+            .frame(maxWidth: compact ? nil : .infinity)
+            .padding(.vertical, 14)
+            .padding(.horizontal, compact ? 24 : 16)
+            .foregroundStyle(text)
+            .background(RoundedRectangle(cornerRadius: 12).fill(fill))
+            .opacity(isEnabled ? (configuration.isPressed ? 0.8 : 1) : 0.5)
     }
 }
 
