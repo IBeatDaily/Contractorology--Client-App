@@ -84,15 +84,6 @@ struct LoginView: View {
                             .foregroundStyle(Brand.lime)
                     }
                     .padding(.top, 8)
-
-                    VStack(spacing: 4) {
-                        Text("Need help? Call or text Brandon")
-                            .font(.footnote)
-                            .foregroundStyle(Brand.steel)
-                        Link(Contact.brandonPhoneDisplay, destination: Contact.callURL)
-                            .font(.footnote.weight(.semibold))
-                            .foregroundStyle(.white)
-                    }
                     .padding(.bottom, 32)
                 }
                 .padding(.horizontal, 24)
