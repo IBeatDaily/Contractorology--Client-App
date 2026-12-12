@@ -1,0 +1,421 @@
+import SwiftUI
+import UIKit
+
+// MARK: - Login
+
+struct LoginView: View {
+    @Environment(AppSession.self) private var session
+
+    @State private var email = ""
+    @State private var password = ""
+    @State private var isWorking = false
+    @State private var errorMessage: String?
+    @State private var showForgot = false
+    @State private var showInvite = false
+    @FocusState private var focus: Field?
+
+    private enum Field { case email, password }
+
+    private var canSubmit: Bool {
+        !email.trimmingCharacters(in: .whitespaces).isEmpty && !password.isEmpty && !isWorking
+    }
+
+    var body: some View {
+        ZStack {
+            Brand.navy.ignoresSafeArea()
+            ScrollView {
+                VStack(spacing: 28) {
+                    Image("LaunchLogo")
+                        .resizable()
+                        .scaledToFit()
+                        .frame(maxWidth: 260)
+                        .padding(.top, 48)
+                        .accessibilityLabel("Contractorology. Build, Haul, Deliver.")
+
+                    if let notice = session.signedOutNotice {
+                        Text(notice)
+                            .font(.subheadline)
+                            .foregroundStyle(Brand.navy)
+                            .padding(12)
+                            .frame(maxWidth: .infinity)
+                            .background(RoundedRectangle(cornerRadius: 10).fill(Brand.lime))
+                    }
+
+                    VStack(spacing: 14) {
+                        BrandTextField(title: "Email", text: $email)
+                            .textContentType(.username)
+                            .keyboardType(.emailAddress)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                            .focused($focus, equals: .email)
+                            .submitLabel(.next)
+                            .onSubmit { focus = .password }
+
+                        BrandTextField(title: "Password", text: $password, secure: true)
+                            .textContentType(.password)
+                            .focused($focus, equals: .password)
+                            .submitLabel(.go)
+                            .onSubmit { Task { await logIn() } }
+
+                        Button {
+                            Task { await logIn() }
+                        } label: {
+                            HStack {
+                                if isWorking { ProgressView().tint(Brand.navy) }
+                                Text("Log in")
+                            }
+                        }
+                        .buttonStyle(LimeButtonStyle())
+                        .disabled(!canSubmit)
+                        .padding(.top, 4)
+
+                        Button("Forgot password?") { showForgot = true }
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.white)
+                            .padding(.top, 4)
+                    }
+
+                    VStack(spacing: 6) {
+                        Text("New customer?")
+                            .font(.footnote)
+                            .foregroundStyle(Brand.steel)
+                        Button("Have an invite?") { showInvite = true }
+                            .font(.headline)
+                            .foregroundStyle(Brand.lime)
+                    }
+                    .padding(.top, 8)
+
+                    VStack(spacing: 4) {
+                        Text("Need help? Call or text Brandon")
+                            .font(.footnote)
+                            .foregroundStyle(Brand.steel)
+                        Link(Contact.brandonPhoneDisplay, destination: Contact.callURL)
+                            .font(.footnote.weight(.semibold))
+                            .foregroundStyle(.white)
+                    }
+                    .padding(.bottom, 32)
+                }
+                .padding(.horizontal, 24)
+                .frame(maxWidth: 480)
+                .frame(maxWidth: .infinity)
+            }
+            .scrollDismissesKeyboard(.interactively)
+        }
+        .preferredColorScheme(.dark)
+        .errorAlert($errorMessage)
+        .sheet(isPresented: $showForgot) {
+            ForgotPasswordView(email: email)
+        }
+        .sheet(isPresented: $showInvite) {
+            InviteSignupView()
+        }
+    }
+
+    private func logIn() async {
+        guard canSubmit else { return }
+        isWorking = true
+        defer { isWorking = false }
+        do {
+            let response = try await session.api.login(
+                email: email.trimmingCharacters(in: .whitespacesAndNewlines),
+                password: password
+            )
+            session.didAuthenticate(response)
+        } catch {
+            errorMessage = userMessage(for: error)
+        }
+    }
+}
+
+/// White rounded text field used on the navy login screens.
+struct BrandTextField: View {
+    let title: String
+    @Binding var text: String
+    var secure = false
+
+    var body: some View {
+        Group {
+            if secure {
+                SecureField("", text: $text, prompt: Text(title).foregroundStyle(Brand.steel))
+            } else {
+                TextField("", text: $text, prompt: Text(title).foregroundStyle(Brand.steel))
+            }
+        }
+        .font(.body)
+        .foregroundStyle(Brand.navy)
+        .padding(14)
+        .background(RoundedRectangle(cornerRadius: 12).fill(.white))
+        .environment(\.colorScheme, .light)
+        .accessibilityLabel(title)
+    }
+}
+
+// MARK: - Forgot password
+
+struct ForgotPasswordView: View {
+    @Environment(AppSession.self) private var session
+    @Environment(\.dismiss) private var dismiss
+
+    @State var email: String
+    @State private var isWorking = false
+    @State private var resultMessage: String?
+    @State private var errorMessage: String?
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                if let resultMessage {
+                    Section {
+                        Label(resultMessage, systemImage: "envelope.badge")
+                    }
+                    .brandRow()
+                } else {
+                    Section {
+                        TextField("Email", text: $email)
+                            .textContentType(.username)
+                            .keyboardType(.emailAddress)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                    } footer: {
+                        Text("We'll email you a link to choose a new password.")
+                    }
+                    .brandRow()
+
+                    Section {
+                        Button {
+                            Task { await send() }
+                        } label: {
+                            HStack {
+                                if isWorking { ProgressView() }
+                                Text("Send reset link")
+                            }
+                        }
+                        .buttonStyle(PrimaryButtonStyle())
+                        .disabled(email.trimmingCharacters(in: .whitespaces).isEmpty || isWorking)
+                    }
+                    .listRowBackground(Color.clear)
+                    .listRowInsets(EdgeInsets())
+                }
+            }
+            .brandListBackground()
+            .navigationTitle("Forgot password")
+            .navigationBarTitleDisplayMode(.inline)
+            .brandNavigationBar()
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button(resultMessage == nil ? "Cancel" : "Done") { dismiss() }
+                }
+            }
+            .errorAlert($errorMessage)
+        }
+    }
+
+    private func send() async {
+        isWorking = true
+        defer { isWorking = false }
+        do {
+            let response = try await session.api.forgotPassword(email: email.trimmingCharacters(in: .whitespacesAndNewlines))
+            resultMessage = response.message ?? "If that email has an account, a reset link is on its way."
+        } catch {
+            errorMessage = userMessage(for: error)
+        }
+    }
+}
+
+// MARK: - Invite signup
+
+/// Pulls the invite code out of either a bare code or a full invite link.
+func extractInviteCode(from text: String) -> String? {
+    let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty else { return nil }
+    if let range = trimmed.range(of: "code=", options: .caseInsensitive) {
+        let code = trimmed[range.upperBound...].prefix { $0.isLetter || $0.isNumber }
+        return code.isEmpty ? nil : String(code).uppercased()
+    }
+    let code = trimmed.filter { $0.isLetter || $0.isNumber }
+    guard (4...20).contains(code.count), !trimmed.contains("/") else { return nil }
+    return code.uppercased()
+}
+
+struct InviteSignupView: View {
+    @Environment(AppSession.self) private var session
+    @Environment(\.dismiss) private var dismiss
+
+    @State private var codeText = ""
+    @State private var invite: InviteCheck?
+    @State private var inviteCode = ""
+    @State private var isWorking = false
+    @State private var errorMessage: String?
+
+    @State private var companyName = ""
+    @State private var companyPhone = ""
+    @State private var companyAddress = ""
+    @State private var name = ""
+    @State private var phone = ""
+    @State private var email = ""
+    @State private var password = ""
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                if let invite {
+                    signupSections(invite)
+                } else {
+                    codeSections
+                }
+            }
+            .brandListBackground()
+            .navigationTitle(invite == nil ? "Have an invite?" : "Create your login")
+            .navigationBarTitleDisplayMode(.inline)
+            .brandNavigationBar()
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Cancel") { dismiss() }
+                }
+            }
+            .errorAlert($errorMessage)
+        }
+    }
+
+    @ViewBuilder
+    private var codeSections: some View {
+        Section {
+            TextField("Invite code or link", text: $codeText, axis: .vertical)
+                .textInputAutocapitalization(.characters)
+                .autocorrectionDisabled()
+            Button("Paste") {
+                if let text = UIPasteboard.general.string { codeText = text }
+            }
+        } footer: {
+            Text("Paste the 8 character code or the whole invite link you were sent.")
+        }
+        .brandRow()
+
+        Section {
+            Button {
+                Task { await checkCode() }
+            } label: {
+                HStack {
+                    if isWorking { ProgressView() }
+                    Text("Continue")
+                }
+            }
+            .buttonStyle(PrimaryButtonStyle())
+            .disabled(extractInviteCode(from: codeText) == nil || isWorking)
+        }
+        .listRowBackground(Color.clear)
+        .listRowInsets(EdgeInsets())
+    }
+
+    @ViewBuilder
+    private func signupSections(_ invite: InviteCheck) -> some View {
+        if invite.isNewCompany {
+            Section("Your company") {
+                TextField("Company name", text: $companyName)
+                    .textContentType(.organizationName)
+                TextField("Company phone", text: $companyPhone)
+                    .keyboardType(.phonePad)
+                    .textContentType(.telephoneNumber)
+                TextField("Company address", text: $companyAddress, axis: .vertical)
+                    .textContentType(.fullStreetAddress)
+            }
+            .brandRow()
+        } else {
+            Section {
+                Label("Joining \(invite.companyName ?? "your company")", systemImage: "building.2")
+                    .font(.headline)
+            }
+            .brandRow()
+        }
+
+        Section {
+            TextField("Your name", text: $name)
+                .textContentType(.name)
+            TextField("Your phone", text: $phone)
+                .keyboardType(.phonePad)
+                .textContentType(.telephoneNumber)
+            TextField("Email", text: $email)
+                .keyboardType(.emailAddress)
+                .textContentType(.username)
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+            SecureField("Password (at least 8 characters)", text: $password)
+                .textContentType(.newPassword)
+        } header: {
+            Text("You")
+        } footer: {
+            if !password.isEmpty && password.count < 8 {
+                Text("Passwords need at least 8 characters.")
+                    .foregroundStyle(Brand.danger)
+            }
+        }
+        .brandRow()
+
+        Section {
+            Button {
+                Task { await signUp() }
+            } label: {
+                HStack {
+                    if isWorking { ProgressView() }
+                    Text("Create login")
+                }
+            }
+            .buttonStyle(LimeButtonStyle())
+            .disabled(!canSignUp(invite) || isWorking)
+        }
+        .listRowBackground(Color.clear)
+        .listRowInsets(EdgeInsets())
+    }
+
+    private func canSignUp(_ invite: InviteCheck) -> Bool {
+        let base = !name.trimmed.isEmpty && !email.trimmed.isEmpty && password.count >= 8
+        return invite.isNewCompany ? base && !companyName.trimmed.isEmpty : base
+    }
+
+    private func checkCode() async {
+        guard let code = extractInviteCode(from: codeText) else { return }
+        isWorking = true
+        defer { isWorking = false }
+        do {
+            invite = try await session.api.checkInvite(code: code)
+            inviteCode = code
+        } catch {
+            errorMessage = userMessage(for: error)
+        }
+    }
+
+    private func signUp() async {
+        guard let invite else { return }
+        isWorking = true
+        defer { isWorking = false }
+        var body: JSONBody = [
+            "invite_code": inviteCode,
+            "name": name.trimmed,
+            "phone": phone.trimmed,
+            "email": email.trimmed,
+            "password": password,
+        ]
+        if invite.isNewCompany {
+            body["company_name"] = companyName.trimmed
+            body["company_phone"] = companyPhone.trimmed
+            body["company_address"] = companyAddress.trimmed
+        }
+        do {
+            let response = try await session.api.signup(body)
+            session.didAuthenticate(response)
+            dismiss()
+        } catch {
+            errorMessage = userMessage(for: error)
+        }
+    }
+}
+
+extension String {
+    var trimmed: String { trimmingCharacters(in: .whitespacesAndNewlines) }
+
+    /// nil when the string is empty after trimming.
+    var nilIfBlank: String? {
+        let t = trimmed
+        return t.isEmpty ? nil : t
+    }
+}

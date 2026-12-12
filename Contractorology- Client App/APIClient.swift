@@ -1,0 +1,869 @@
+import Foundation
+
+// MARK: - Models
+//
+// Codable models matching API.md. The decoder uses `.convertFromSnakeCase`, so `dropoff_address`
+// becomes `dropoffAddress`. Every field the API may leave out or send as null is optional, and status
+// values are kept as raw strings with a safe enum view on top, so a new value never crashes decoding.
+
+/// Decodes a boolean that the server may send as `true/false`, `0/1`, or a string (SQLite rows).
+nonisolated struct FlexBool: Codable, Hashable, Sendable {
+    let value: Bool
+
+    init(_ value: Bool) { self.value = value }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.singleValueContainer()
+        if let b = try? c.decode(Bool.self) {
+            value = b
+        } else if let i = try? c.decode(Int.self) {
+            value = i != 0
+        } else if let s = try? c.decode(String.self) {
+            value = ["1", "true", "yes"].contains(s.lowercased())
+        } else {
+            value = false
+        }
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.singleValueContainer()
+        try c.encode(value)
+    }
+}
+
+nonisolated enum UserRole: String, Sendable {
+    case admin
+    case customerAdmin = "customer_admin"
+    case customer
+    case unknown
+}
+
+nonisolated struct User: Codable, Hashable, Sendable {
+    let id: String
+    let name: String?
+    let email: String?
+    let phone: String?
+    let role: String?
+    let companyId: String?
+    let companyName: String?
+
+    var roleKind: UserRole { UserRole(rawValue: role ?? "") ?? .unknown }
+}
+
+nonisolated struct AuthResponse: Codable, Sendable {
+    let token: String
+    let user: User
+}
+
+nonisolated enum DeliveryStatus: String, CaseIterable, Sendable {
+    case new
+    case accepted
+    case pickedUp = "picked_up"
+    case delivered
+    case cancelled
+    case unknown
+}
+
+nonisolated enum LoadType: String, CaseIterable, Identifiable, Sendable {
+    case bed
+    case pipeRack = "pipe_rack"
+    case trailer
+
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .bed: "Bed"
+        case .pipeRack: "Pipe rack"
+        case .trailer: "Trailer"
+        }
+    }
+}
+
+nonisolated struct DeliveryInvoiceSummary: Codable, Hashable, Sendable {
+    let id: String
+    let number: Int?
+    let status: String?
+    let total: Double?
+    let needsPrice: Bool?
+    let pdfUrl: String?
+}
+
+nonisolated struct Delivery: Codable, Identifiable, Hashable, Sendable {
+    let id: String
+    let number: Int?
+    let status: String?
+    let statusLabel: String?
+    let companyId: String?
+    let companyName: String?
+    let createdBy: String?
+    let createdByName: String?
+    let poNumber: String?
+    let pickupName: String?
+    let pickupAddress: String?
+    let pickupContact: String?
+    let pickupPhone: String?
+    let dropoffName: String?
+    let dropoffAddress: String?
+    let dropoffContact: String?
+    let dropoffPhone: String?
+    let requestedDate: String?
+    let requestedWindow: String?
+    let items: String?
+    let notes: String?
+    let signatureRequired: Bool?
+    let hasSignature: Bool?
+    let signatureUrl: String?
+    let receivedBy: String?
+    let signedAt: String?
+    let driverNotes: String?
+    let photoCount: Int?
+    let loadType: String?
+    let loadTypeLabel: String?
+    let miles: Double?
+    let milesSource: String?
+    let pickupLat: Double?
+    let pickupLng: Double?
+    let dropoffLat: Double?
+    let dropoffLng: Double?
+    let rush: Bool?
+    let afterHours: Bool?
+    let extraStops: Int?
+    let showPrice: Bool?
+    let priceEstimate: Double?
+    let finalPrice: Double?
+    let companyBilling: String?
+    let invoice: DeliveryInvoiceSummary?
+    let shareUrl: String?
+    let source: String?
+    let tracking: Bool?
+    let acceptedAt: String?
+    let pickedUpAt: String?
+    let deliveredAt: String?
+    let cancelledAt: String?
+    let createdAt: String?
+    let updatedAt: String?
+
+    var statusKind: DeliveryStatus { DeliveryStatus(rawValue: status ?? "") ?? .unknown }
+
+    /// Day rate customers don't receive the price fields at all.
+    var pricesVisible: Bool { showPrice ?? (priceEstimate != nil || finalPrice != nil) }
+
+    var displayTitle: String {
+        if let name = dropoffName, !name.isEmpty { return name }
+        return dropoffAddress ?? "Delivery"
+    }
+
+    var numberText: String { number.map { "#\($0)" } ?? "#—" }
+}
+
+nonisolated struct DeliveryPhoto: Codable, Identifiable, Hashable, Sendable {
+    let id: String
+    let kind: String?
+    let caption: String?
+    let takenAt: String?
+    let createdAt: String?
+    let contentType: String?
+    let url: String?
+}
+
+nonisolated struct DeliveryEvent: Codable, Hashable, Sendable {
+    let id: Int?
+    let type: String?
+    let message: String?
+    let userName: String?
+    let createdAt: String?
+}
+
+nonisolated struct DeliveryDetail: Codable, Sendable {
+    let delivery: Delivery
+    let photos: [DeliveryPhoto]?
+    let events: [DeliveryEvent]?
+}
+
+nonisolated struct TrackPoint: Codable, Hashable, Sendable {
+    let lat: Double?
+    let lng: Double?
+    let address: String?
+    let name: String?
+}
+
+nonisolated struct DriverLocation: Codable, Hashable, Sendable {
+    let lat: Double
+    let lng: Double
+    let heading: Double?
+    let speed: Double?
+    let recordedAt: String?
+    let ageSeconds: Double?
+}
+
+nonisolated struct TrackingInfo: Codable, Sendable {
+    let status: String?
+    let active: Bool?
+    let phase: String?
+    let pickup: TrackPoint?
+    let dropoff: TrackPoint?
+    let driver: DriverLocation?
+}
+
+nonisolated struct ShareLinkResponse: Codable, Sendable {
+    let url: String
+    let token: String?
+}
+
+nonisolated struct Company: Codable, Identifiable, Hashable, Sendable {
+    let id: String
+    let name: String?
+    let phone: String?
+    let address: String?
+    let billing: String?
+    let billingEmail: String?
+    let billingAttn: String?
+    let termsDays: Int?
+    let userCount: Int?
+    let deliveryCount: Int?
+    let activeCount: Int?
+    let createdAt: String?
+
+    var isDayRate: Bool { billing == "day_rate" }
+    var billingLabel: String { isDayRate ? "Day rate" : "Per delivery" }
+}
+
+nonisolated struct CompanyUser: Codable, Identifiable, Hashable, Sendable {
+    let id: String
+    let name: String?
+    let email: String?
+    let phone: String?
+    let role: String?
+    let active: FlexBool?
+    let createdAt: String?
+    let lastLoginAt: String?
+
+    var isActive: Bool { active?.value ?? true }
+
+    /// Deleted by its owner (DELETE /me): the server swaps in a placeholder email, and it can't be restored.
+    var isDeleted: Bool { email?.lowercased().hasSuffix("@deleted.invalid") == true }
+
+    var roleLabel: String {
+        switch UserRole(rawValue: role ?? "") ?? .unknown {
+        case .customerAdmin: "Account owner"
+        case .customer: "Staff"
+        case .admin: "Admin"
+        case .unknown: role ?? "—"
+        }
+    }
+}
+
+nonisolated struct CompanyResponse: Codable, Sendable {
+    let company: Company?
+    let users: [CompanyUser]?
+}
+
+nonisolated struct Invite: Codable, Identifiable, Hashable, Sendable {
+    let code: String
+    let role: String?
+    let note: String?
+    let companyName: String?
+    let createdAt: String?
+    let expiresAt: String?
+    let usedAt: String?
+    let usedByName: String?
+    let link: String?
+
+    var id: String { code }
+}
+
+nonisolated struct InviteCreated: Codable, Sendable {
+    let code: String
+    let link: String
+}
+
+nonisolated struct InviteCheck: Codable, Sendable {
+    let code: String?
+    let type: String?
+    let companyName: String?
+    let role: String?
+
+    var isNewCompany: Bool { type != "join_company" }
+}
+
+nonisolated struct ResetLink: Codable, Sendable {
+    let link: String
+    let hours: Int?
+}
+
+nonisolated struct MessageResponse: Codable, Sendable {
+    let ok: Bool?
+    let message: String?
+}
+
+nonisolated enum InvoiceStatus: String, Sendable {
+    case draft, sent, paid, void, unknown
+}
+
+nonisolated struct InvoiceLine: Codable, Hashable, Sendable {
+    let date: String?
+    let description: String?
+    let miles: Double?
+    let extra: String?
+    let amount: Double?
+}
+
+nonisolated struct Invoice: Codable, Identifiable, Hashable, Sendable {
+    let id: String
+    let number: Int?
+    let kind: String?
+    let status: String?
+    let companyId: String?
+    let deliveryId: String?
+    let billToName: String?
+    let billToAttn: String?
+    let billToAddress: String?
+    let billToEmail: String?
+    let invoiceDate: String?
+    let periodStart: String?
+    let periodEnd: String?
+    let dueDate: String?
+    let extraColLabel: String?
+    let lines: [InvoiceLine]?
+    let subtotal: Double?
+    let credits: Double?
+    let total: Double?
+    let summary: String?
+    let footer: String?
+    let notes: String?
+    let needsPrice: Bool?
+    let sentAt: String?
+    let sentTo: String?
+    let paidAt: String?
+    let paidAmount: Double?
+    let voidedAt: String?
+    let source: String?
+    let pdfUrl: String?
+    let filename: String?
+    let createdAt: String?
+    let updatedAt: String?
+
+    var statusKind: InvoiceStatus { InvoiceStatus(rawValue: status ?? "") ?? .unknown }
+    var numberText: String { number.map { "#\($0)" } ?? "#—" }
+
+    /// Sent and the due date (a plain YYYY-MM-DD) is before today.
+    func isPastDue(today: String) -> Bool {
+        guard statusKind == .sent, let due = dueDate, !due.isEmpty else { return false }
+        return due < today
+    }
+}
+
+nonisolated struct MileageSummary: Codable, Sendable {
+    let from: String?
+    let to: String?
+    let totalMiles: Double?
+    let days: Int?
+    let byMonth: [String: Double]?
+}
+
+nonisolated struct Backup: Codable, Identifiable, Hashable, Sendable {
+    let date: String
+    let bytes: Double?
+    let savedAt: String?
+    let counts: [String: Double]?
+
+    var id: String { date }
+}
+
+nonisolated struct BackupList: Codable, Sendable {
+    let backups: [Backup]?
+    let keepDays: Int?
+}
+
+// MARK: Rates
+
+nonisolated struct LoadPrices: Codable, Sendable {
+    let bed: Double
+    let pipeRack: Double
+    let trailer: Double
+
+    func price(for type: LoadType) -> Double {
+        switch type {
+        case .bed: bed
+        case .pipeRack: pipeRack
+        case .trailer: trailer
+        }
+    }
+}
+
+nonisolated struct RateZone: Codable, Sendable {
+    let name: String?
+    let label: String?
+    let max: Double
+    let bed: Double
+    let pipeRack: Double
+    let trailer: Double
+
+    var prices: LoadPrices { LoadPrices(bed: bed, pipeRack: pipeRack, trailer: trailer) }
+}
+
+nonisolated struct LongDistance: Codable, Sendable {
+    let afterMiles: Double
+    let perMile: LoadPrices
+}
+
+nonisolated struct RateAddon: Codable, Sendable {
+    let label: String?
+    let price: Double
+}
+
+nonisolated struct RateAddons: Codable, Sendable {
+    let rush: RateAddon?
+    let afterHours: RateAddon?
+    let extraStop: RateAddon?
+}
+
+nonisolated struct Rates: Codable, Sendable {
+    let zones: [RateZone]?
+    let longDistance: LongDistance?
+    let addons: RateAddons?
+    let notes: [String]?
+    let rateSheetUrl: String?
+
+    /// Same math as the server's rate sheet estimate. Returns nil when miles are unknown.
+    func estimate(miles: Double?, loadType: LoadType, rush: Bool, afterHours: Bool, extraStops: Int) -> Double? {
+        guard let miles, miles > 0, let zones, !zones.isEmpty else { return nil }
+        var total: Double
+        if let zone = zones.first(where: { miles <= $0.max }) {
+            total = zone.prices.price(for: loadType)
+        } else if let last = zones.last, let long = longDistance {
+            total = last.prices.price(for: loadType)
+                + ((miles - long.afterMiles) * long.perMile.price(for: loadType) * 100).rounded() / 100
+        } else {
+            return nil
+        }
+        if rush { total += addons?.rush?.price ?? 0 }
+        if afterHours { total += addons?.afterHours?.price ?? 0 }
+        let stops = max(0, min(10, extraStops))
+        total += Double(stops) * (addons?.extraStop?.price ?? 0)
+        return (total * 100).rounded() / 100
+    }
+}
+
+// MARK: - Envelopes
+
+private nonisolated struct UserEnvelope: Codable, Sendable { let user: User }
+private nonisolated struct DeliveriesEnvelope: Codable, Sendable { let deliveries: [Delivery] }
+private nonisolated struct DeliveryEnvelope: Codable, Sendable { let delivery: Delivery }
+private nonisolated struct RatesEnvelope: Codable, Sendable { let rates: Rates }
+private nonisolated struct CompaniesEnvelope: Codable, Sendable { let companies: [Company] }
+private nonisolated struct CompanyEnvelope: Codable, Sendable { let company: Company }
+private nonisolated struct UsersEnvelope: Codable, Sendable { let users: [CompanyUser] }
+private nonisolated struct InvitesEnvelope: Codable, Sendable { let invites: [Invite] }
+private nonisolated struct InvoicesEnvelope: Codable, Sendable { let invoices: [Invoice] }
+private nonisolated struct InvoiceEnvelope: Codable, Sendable { let invoice: Invoice }
+private nonisolated struct ErrorEnvelope: Codable, Sendable { let error: String? }
+private nonisolated struct Empty: Codable, Sendable {}
+
+// MARK: - Errors
+
+enum APIError: LocalizedError {
+    /// The server answered with an error. `message` is safe to show.
+    case server(status: Int, message: String)
+    /// The token is missing, expired or revoked.
+    case unauthorized(String)
+    case network(String)
+    case decoding(String)
+
+    var status: Int? {
+        switch self {
+        case .server(let status, _): status
+        case .unauthorized: 401
+        default: nil
+        }
+    }
+
+    var errorDescription: String? {
+        switch self {
+        case .server(_, let message), .unauthorized(let message), .network(let message), .decoding(let message):
+            message
+        }
+    }
+}
+
+/// Text to show for an error, or nil when the error is just a cancelled task (nothing to show).
+func userMessage(for error: Error) -> String? {
+    if error is CancellationError { return nil }
+    if let urlError = error as? URLError, urlError.code == .cancelled { return nil }
+    return (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
+}
+
+// MARK: - Client
+
+/// JSON body for requests. Values are String, Bool, Int, Double or NSNull (to clear a field).
+typealias JSONBody = [String: Any]
+
+@Observable
+final class APIClient {
+    static let shared = APIClient()
+
+    static let host = URL(string: "https://portal.contractorology.co")!
+    static let baseURL = URL(string: "https://portal.contractorology.co/api")!
+
+    /// The saved login token, mirrored from the Keychain.
+    private(set) var token: String? = KeychainStore.loadToken()
+
+    /// Called when any request made with a token gets a 401.
+    @ObservationIgnored var onUnauthorized: (() -> Void)?
+
+    @ObservationIgnored private var cachedRates: Rates?
+
+    private let session: URLSession = {
+        let config = URLSessionConfiguration.default
+        config.timeoutIntervalForRequest = 30
+        config.requestCachePolicy = .reloadIgnoringLocalCacheData
+        return URLSession(configuration: config)
+    }()
+
+    private let decoder: JSONDecoder = {
+        let d = JSONDecoder()
+        d.keyDecodingStrategy = .convertFromSnakeCase
+        return d
+    }()
+
+    // MARK: Token
+
+    func setToken(_ token: String?) {
+        self.token = token
+        if let token {
+            KeychainStore.saveToken(token)
+        } else {
+            KeychainStore.deleteToken()
+            cachedRates = nil
+        }
+    }
+
+    // MARK: Core
+
+    /// Builds a URL for an API path (`/deliveries`) or a server path (`/api/photos/…`).
+    func url(for path: String, query: [String: String?] = [:]) -> URL? {
+        var url: URL?
+        if path.hasPrefix("http://") || path.hasPrefix("https://") {
+            url = URL(string: path)
+        } else if path.hasPrefix("/api/") {
+            url = URL(string: path, relativeTo: Self.host)?.absoluteURL
+        } else {
+            url = URL(string: Self.baseURL.absoluteString + path)
+        }
+        guard let url, !query.isEmpty else { return url }
+        var comps = URLComponents(url: url, resolvingAgainstBaseURL: false)
+        var items = comps?.queryItems ?? []
+        for (key, value) in query.sorted(by: { $0.key < $1.key }) {
+            if let value, !value.isEmpty { items.append(URLQueryItem(name: key, value: value)) }
+        }
+        comps?.queryItems = items.isEmpty ? nil : items
+        return comps?.url
+    }
+
+    /// Sends a request and returns the raw body after checking the status code.
+    func data(
+        _ method: String,
+        _ path: String,
+        query: [String: String?] = [:],
+        body: JSONBody? = nil,
+        authorized: Bool = true
+    ) async throws -> (Data, HTTPURLResponse) {
+        guard let url = url(for: path, query: query) else {
+            throw APIError.network("That address doesn't look right.")
+        }
+        var request = URLRequest(url: url)
+        request.httpMethod = method
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        let sentToken = authorized ? token : nil
+        if let sentToken {
+            request.setValue("Bearer \(sentToken)", forHTTPHeaderField: "Authorization")
+        }
+        if let body {
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            request.httpBody = try JSONSerialization.data(withJSONObject: body)
+        } else if method != "GET" && method != "DELETE" {
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            request.httpBody = Data("{}".utf8)
+        }
+
+        let data: Data
+        let response: URLResponse
+        do {
+            (data, response) = try await session.data(for: request)
+        } catch let error as URLError where error.code == .cancelled {
+            throw CancellationError()
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            throw APIError.network("Can't reach Contractorology right now. Check your connection and try again.")
+        }
+
+        guard let http = response as? HTTPURLResponse else {
+            throw APIError.network("No response from the server. Try again.")
+        }
+        guard (200..<300).contains(http.statusCode) else {
+            let message = (try? decoder.decode(ErrorEnvelope.self, from: data))?.error
+                ?? "Something went wrong (error \(http.statusCode)). Try again."
+            if http.statusCode == 401 && sentToken != nil {
+                // A 401 anywhere means the saved token is no good: clear it and go back to login.
+                setToken(nil)
+                onUnauthorized?()
+                throw APIError.unauthorized(message)
+            }
+            throw APIError.server(status: http.statusCode, message: message)
+        }
+        return (data, http)
+    }
+
+    func send<T: Decodable>(
+        _ method: String,
+        _ path: String,
+        query: [String: String?] = [:],
+        body: JSONBody? = nil,
+        authorized: Bool = true,
+        as type: T.Type = T.self
+    ) async throws -> T {
+        let (data, _) = try await self.data(method, path, query: query, body: body, authorized: authorized)
+        do {
+            return try decoder.decode(T.self, from: data)
+        } catch {
+            throw APIError.decoding("The server sent something this app didn't understand. Try again, or update the app.")
+        }
+    }
+
+    /// Downloads a file (PDF, CSV, JSON) with the auth header and saves it to a temporary file.
+    func downloadFile(_ path: String, query: [String: String?] = [:], fallbackName: String) async throws -> URL {
+        let (data, http) = try await self.data("GET", path, query: query)
+        let name = Self.filename(from: http) ?? fallbackName
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("Downloads", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let fileURL = dir.appendingPathComponent(name)
+        try data.write(to: fileURL, options: .atomic)
+        return fileURL
+    }
+
+    private static func filename(from response: HTTPURLResponse) -> String? {
+        guard let disposition = response.value(forHTTPHeaderField: "Content-Disposition"),
+              let range = disposition.range(of: "filename=\"") else { return nil }
+        let rest = disposition[range.upperBound...]
+        guard let end = rest.firstIndex(of: "\"") else { return nil }
+        let name = String(rest[..<end]).replacingOccurrences(of: "/", with: "-")
+        return name.isEmpty ? nil : name
+    }
+
+    // MARK: Auth and account
+
+    func login(email: String, password: String) async throws -> AuthResponse {
+        try await send("POST", "/auth/login",
+                       body: ["email": email, "password": password, "client": "app"],
+                       authorized: false)
+    }
+
+    func me() async throws -> User {
+        try await send("GET", "/me", as: UserEnvelope.self).user
+    }
+
+    func logout() async throws {
+        _ = try await data("POST", "/auth/logout")
+    }
+
+    func forgotPassword(email: String) async throws -> MessageResponse {
+        try await send("POST", "/auth/forgot", body: ["email": email], authorized: false)
+    }
+
+    func checkInvite(code: String) async throws -> InviteCheck {
+        let encoded = code.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? code
+        return try await send("GET", "/invites/\(encoded)", authorized: false)
+    }
+
+    func signup(_ body: JSONBody) async throws -> AuthResponse {
+        var body = body
+        body["client"] = "app"
+        return try await send("POST", "/auth/signup", body: body, authorized: false)
+    }
+
+    func updateMe(name: String, phone: String) async throws -> User {
+        try await send("PATCH", "/me", body: ["name": name, "phone": phone], as: UserEnvelope.self).user
+    }
+
+    func changePassword(current: String, new: String) async throws {
+        _ = try await data("POST", "/me/password", body: ["current_password": current, "new_password": new])
+    }
+
+    /// Returns `{ ok, deleted }`; afterwards the token is dead, so the caller signs out locally.
+    /// The admin account gets 400. Callers still handle 404/405 in case an older server is running.
+    func deleteAccount() async throws {
+        _ = try await data("DELETE", "/me")
+    }
+
+    // MARK: Deliveries
+
+    func deliveries(status: String? = nil, search: String? = nil, companyId: String? = nil, limit: Int? = nil) async throws -> [Delivery] {
+        try await send("GET", "/deliveries", query: [
+            "status": status,
+            "q": search,
+            "company_id": companyId,
+            "limit": limit.map(String.init),
+        ], as: DeliveriesEnvelope.self).deliveries
+    }
+
+    func delivery(id: String) async throws -> DeliveryDetail {
+        try await send("GET", "/deliveries/\(id)")
+    }
+
+    func createDelivery(_ body: JSONBody) async throws -> Delivery {
+        try await send("POST", "/deliveries", body: body, as: DeliveryEnvelope.self).delivery
+    }
+
+    func updateDelivery(id: String, _ body: JSONBody) async throws -> Delivery {
+        try await send("PATCH", "/deliveries/\(id)", body: body, as: DeliveryEnvelope.self).delivery
+    }
+
+    func setStatus(id: String, status: String, note: String? = nil, force: Bool = false) async throws -> Delivery {
+        var body: JSONBody = ["status": status]
+        if let note, !note.isEmpty { body["note"] = note }
+        if force { body["force"] = true }
+        return try await send("POST", "/deliveries/\(id)/status", body: body, as: DeliveryEnvelope.self).delivery
+    }
+
+    func tracking(id: String) async throws -> TrackingInfo {
+        try await send("GET", "/deliveries/\(id)/tracking")
+    }
+
+    func shareLink(id: String, reset: Bool = false) async throws -> ShareLinkResponse {
+        try await send("POST", "/deliveries/\(id)/share", body: reset ? ["reset": true] : [:])
+    }
+
+    func rates() async throws -> Rates {
+        if let cachedRates { return cachedRates }
+        let rates = try await send("GET", "/rates", authorized: false, as: RatesEnvelope.self).rates
+        cachedRates = rates
+        return rates
+    }
+
+    // MARK: Company (customer side)
+
+    func company() async throws -> CompanyResponse {
+        try await send("GET", "/company")
+    }
+
+    func updateCompany(_ body: JSONBody) async throws -> Company {
+        try await send("PATCH", "/company", body: body, as: CompanyEnvelope.self).company
+    }
+
+    func companyInvites() async throws -> [Invite] {
+        try await send("GET", "/company/invites", as: InvitesEnvelope.self).invites
+    }
+
+    func createCompanyInvite(note: String, role: String) async throws -> InviteCreated {
+        var body: JSONBody = ["role": role]
+        if !note.isEmpty { body["note"] = note }
+        return try await send("POST", "/company/invites", body: body)
+    }
+
+    func deleteCompanyInvite(code: String) async throws {
+        _ = try await data("DELETE", "/company/invites/\(code)")
+    }
+
+    func removeCompanyUser(id: String) async throws {
+        _ = try await data("DELETE", "/company/users/\(id)")
+    }
+
+    func companyResetLink(userId: String) async throws -> ResetLink {
+        try await send("POST", "/company/users/\(userId)/reset-link")
+    }
+
+    // MARK: Admin: customers, people, invites
+
+    func adminCompanies() async throws -> [Company] {
+        try await send("GET", "/admin/companies", as: CompaniesEnvelope.self).companies
+    }
+
+    func updateAdminCompany(id: String, _ body: JSONBody) async throws -> Company {
+        try await send("PATCH", "/admin/companies/\(id)", body: body, as: CompanyEnvelope.self).company
+    }
+
+    func createAdminCompany(_ body: JSONBody) async throws -> Company {
+        try await send("POST", "/admin/companies", body: body, as: CompanyEnvelope.self).company
+    }
+
+    func adminCompanyUsers(companyId: String) async throws -> [CompanyUser] {
+        try await send("GET", "/admin/companies/\(companyId)/users", as: UsersEnvelope.self).users
+    }
+
+    func adminResetLink(userId: String) async throws -> ResetLink {
+        try await send("POST", "/admin/users/\(userId)/reset-link")
+    }
+
+    func adminRemoveUser(id: String) async throws {
+        _ = try await data("DELETE", "/admin/users/\(id)")
+    }
+
+    func adminRestoreUser(id: String) async throws {
+        _ = try await data("POST", "/admin/users/\(id)/restore")
+    }
+
+    func adminInvites() async throws -> [Invite] {
+        try await send("GET", "/admin/invites", as: InvitesEnvelope.self).invites
+    }
+
+    func createAdminInvite(note: String) async throws -> InviteCreated {
+        try await send("POST", "/admin/invites", body: note.isEmpty ? [:] : ["note": note])
+    }
+
+    func deleteAdminInvite(code: String) async throws {
+        _ = try await data("DELETE", "/admin/invites/\(code)")
+    }
+
+    /// Returns the server's reply as readable text.
+    func sendTestNotification() async throws -> String {
+        let (data, _) = try await self.data("POST", "/admin/test-notification")
+        if let object = try? JSONSerialization.jsonObject(with: data),
+           let pretty = try? JSONSerialization.data(withJSONObject: object, options: [.prettyPrinted, .sortedKeys]),
+           let text = String(data: pretty, encoding: .utf8) {
+            return text
+        }
+        return String(data: data, encoding: .utf8) ?? "Sent."
+    }
+
+    // MARK: Admin: invoices
+
+    func invoices(status: String?) async throws -> [Invoice] {
+        try await send("GET", "/invoices", query: ["status": status], as: InvoicesEnvelope.self).invoices
+    }
+
+    func invoice(id: String) async throws -> Invoice {
+        try await send("GET", "/invoices/\(id)", as: InvoiceEnvelope.self).invoice
+    }
+
+    func updateInvoice(id: String, _ body: JSONBody) async throws -> Invoice {
+        try await send("PATCH", "/invoices/\(id)", body: body, as: InvoiceEnvelope.self).invoice
+    }
+
+    func invoicePDF(id: String, number: Int?) async throws -> URL {
+        try await downloadFile("/invoices/\(id)/pdf", fallbackName: "Invoice-\(number.map(String.init) ?? id).pdf")
+    }
+
+    // MARK: Admin: mileage and backups
+
+    func mileage() async throws -> MileageSummary {
+        try await send("GET", "/mileage")
+    }
+
+    func mileageCSV() async throws -> URL {
+        try await downloadFile("/mileage/export.csv", fallbackName: "Contractorology-mileage.csv")
+    }
+
+    func backups() async throws -> BackupList {
+        try await send("GET", "/admin/backups")
+    }
+
+    func backupNow() async throws {
+        _ = try await data("POST", "/admin/backups")
+    }
+
+    func exportEverything() async throws -> URL {
+        try await downloadFile("/admin/export", fallbackName: "contractorology-portal-backup.json")
+    }
+}
