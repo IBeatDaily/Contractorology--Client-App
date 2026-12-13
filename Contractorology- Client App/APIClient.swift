@@ -46,6 +46,8 @@ nonisolated struct User: Codable, Hashable, Sendable {
     let role: String?
     let companyId: String?
     let companyName: String?
+    /// Whether two step login is turned on. Optional so responses from older servers still decode.
+    var twoStep: FlexBool? = nil
 
     var roleKind: UserRole { UserRole(rawValue: role ?? "") ?? .unknown }
 }
@@ -533,6 +535,8 @@ private nonisolated struct InvitesEnvelope: Codable, Sendable { let invites: [In
 private nonisolated struct InvoicesEnvelope: Codable, Sendable { let invoices: [Invoice] }
 private nonisolated struct InvoiceEnvelope: Codable, Sendable { let invoice: Invoice }
 private nonisolated struct ErrorEnvelope: Codable, Sendable { let error: String? }
+/// The 401 body from POST /auth/login when the account has two step login turned on.
+private nonisolated struct LoginErrorEnvelope: Codable, Sendable { let needsCode: FlexBool? }
 /// The 409 body from POST /admin/companies when the client looks like one that already exists.
 private nonisolated struct DuplicateEnvelope: Codable, Sendable {
     let duplicate: FlexBool?
@@ -551,11 +555,13 @@ enum APIError: LocalizedError {
     case decoding(String)
     /// 409 from POST /admin/companies: a client like this already exists. Nothing was saved.
     case duplicate(message: String, matches: [Company])
+    /// 401 from POST /auth/login with `needs_code: true`: send the login again with a login code.
+    case needsCode(String)
 
     var status: Int? {
         switch self {
         case .server(let status, _): status
-        case .unauthorized: 401
+        case .unauthorized, .needsCode: 401
         case .duplicate: 409
         default: nil
         }
@@ -570,7 +576,7 @@ enum APIError: LocalizedError {
     var errorDescription: String? {
         switch self {
         case .server(_, let message), .unauthorized(let message), .network(let message), .decoding(let message),
-             .duplicate(let message, _):
+             .duplicate(let message, _), .needsCode(let message):
             message
         }
     }
@@ -607,6 +613,9 @@ final class APIClient {
         let config = URLSessionConfiguration.default
         config.timeoutIntervalForRequest = 30
         config.requestCachePolicy = .reloadIgnoringLocalCacheData
+        // No on-disk response cache: login and signup responses carry the token and must never be
+        // written to a file.
+        config.urlCache = nil
         return URLSession(configuration: config)
     }()
 
@@ -633,7 +642,10 @@ final class APIClient {
     /// Builds a URL for an API path (`/deliveries`) or a server path (`/api/photos/…`).
     func url(for path: String, query: [String: String?] = [:]) -> URL? {
         var url: URL?
-        if path.hasPrefix("http://") || path.hasPrefix("https://") {
+        if path.hasPrefix("http://") {
+            // Never send anything over plain http.
+            return nil
+        } else if path.hasPrefix("https://") {
             url = URL(string: path)
         } else if path.hasPrefix("/api/") {
             url = URL(string: path, relativeTo: Self.host)?.absoluteURL
@@ -677,13 +689,14 @@ final class APIClient {
             return (data, response)
         }
         #endif
-        guard let url = url(for: path, query: query) else {
+        guard let url = url(for: path, query: query), url.scheme?.lowercased() == "https" else {
             throw APIError.network("That address doesn't look right.")
         }
         var request = URLRequest(url: url)
         request.httpMethod = method
         request.setValue("application/json", forHTTPHeaderField: "Accept")
-        let sentToken = authorized ? token : nil
+        // The token only ever goes to the portal itself, never to another host.
+        let sentToken = authorized && url.host?.lowercased() == Self.host.host?.lowercased() ? token : nil
         if let sentToken {
             request.setValue("Bearer \(sentToken)", forHTTPHeaderField: "Authorization")
         }
@@ -718,6 +731,13 @@ final class APIClient {
                 setToken(nil)
                 onUnauthorized?()
                 throw APIError.unauthorized(message)
+            }
+            if http.statusCode == 401,
+               (try? decoder.decode(LoginErrorEnvelope.self, from: data))?.needsCode?.value == true {
+                // Two step login: the email and password were right, now a login code is needed.
+                // The body may have no "error" text; the code field is shown either way.
+                let text = (try? decoder.decode(ErrorEnvelope.self, from: data))?.error
+                throw APIError.needsCode(text ?? "That code didn't work. Check it and try again.")
             }
             if http.statusCode == 409,
                let dup = try? decoder.decode(DuplicateEnvelope.self, from: data),
@@ -767,10 +787,12 @@ final class APIClient {
 
     // MARK: Auth and account
 
-    func login(email: String, password: String) async throws -> AuthResponse {
-        try await send("POST", "/auth/login",
-                       body: ["email": email, "password": password, "client": "app"],
-                       authorized: false)
+    /// Pass `code` (an authenticator code or a backup code) on the second try when the first answered
+    /// `needs_code`. A 429 (too many tries) comes back as `APIError.server` and is never retried.
+    func login(email: String, password: String, code: String? = nil) async throws -> AuthResponse {
+        var body: JSONBody = ["email": email, "password": password, "client": "app"]
+        if let code { body["code"] = code }
+        return try await send("POST", "/auth/login", body: body, authorized: false)
     }
 
     func me() async throws -> User {

@@ -17,6 +17,8 @@ struct AccountView: View {
     @State private var showDeleteByEmail = false
     @State private var deleting = false
     @State private var confirmLogout = false
+    /// Require Face ID, on by default. See `AppLock`.
+    @AppStorage(AppLock.settingKey) private var requireFaceID = true
 
     private var user: User? { session.user }
     private var isAdmin: Bool { user?.roleKind == .admin }
@@ -81,6 +83,13 @@ struct AccountView: View {
                 Text("Change password")
             } footer: {
                 Text("At least 8 characters. Other devices will be logged out.")
+            }
+            .brandRow()
+
+            Section {
+                Toggle("Require Face ID", isOn: $requireFaceID)
+            } footer: {
+                Text("Locks the app when you open it and after 5 minutes away. Your passcode works too.")
             }
             .brandRow()
 

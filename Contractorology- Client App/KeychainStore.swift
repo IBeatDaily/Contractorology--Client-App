@@ -28,12 +28,18 @@ enum KeychainStore {
 
     static func saveToken(_ token: String) {
         let data = Data(token.utf8)
-        let update: [String: Any] = [kSecValueData as String: data]
+        // Set the accessibility on update too, so an item saved by an older build is moved to
+        // this-device-only (never synced to iCloud Keychain, never restored to another device).
+        let update: [String: Any] = [
+            kSecValueData as String: data,
+            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
+        ]
         let status = SecItemUpdate(baseQuery as CFDictionary, update as CFDictionary)
         if status == errSecItemNotFound {
             var add = baseQuery
             add[kSecValueData as String] = data
             add[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+            add[kSecAttrSynchronizable as String] = false
             SecItemAdd(add as CFDictionary, nil)
         }
     }

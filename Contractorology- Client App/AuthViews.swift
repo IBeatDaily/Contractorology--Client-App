@@ -8,6 +8,13 @@ struct LoginView: View {
 
     @State private var email = ""
     @State private var password = ""
+    /// Two step login: set after the server answers 401 with `needs_code: true`.
+    @State private var needsCode = false
+    /// An authenticator code (6 digits) or a backup code (10 letters and numbers), so it isn't
+    /// limited to digits or to a length.
+    @State private var code = ""
+    /// The code field starts with the number pad; this switches it to a letter keyboard for backup codes.
+    @State private var usingBackupCode = false
     @State private var isWorking = false
     @State private var errorMessage: String?
     @State private var showForgot = false
@@ -15,10 +22,13 @@ struct LoginView: View {
     @State private var showRequestAccess = false
     @FocusState private var focus: Field?
 
-    private enum Field { case email, password }
+    private enum Field { case email, password, code }
+
+    private var trimmedCode: String { code.trimmingCharacters(in: .whitespacesAndNewlines) }
 
     private var canSubmit: Bool {
         !email.trimmingCharacters(in: .whitespaces).isEmpty && !password.isEmpty && !isWorking
+            && (!needsCode || !trimmedCode.isEmpty)
     }
 
     var body: some View {
@@ -55,8 +65,39 @@ struct LoginView: View {
                         BrandTextField(title: "Password", text: $password, secure: true)
                             .textContentType(.password)
                             .focused($focus, equals: .password)
-                            .submitLabel(.go)
-                            .onSubmit { Task { await logIn() } }
+                            .submitLabel(needsCode ? .next : .go)
+                            .onSubmit {
+                                if needsCode { focus = .code } else { Task { await logIn() } }
+                            }
+
+                        if needsCode {
+                            VStack(alignment: .leading, spacing: 6) {
+                                Text("Login code")
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundStyle(.white)
+                                BrandTextField(title: "6 digit code", text: $code)
+                                    .accessibilityLabel("Login code")
+                                    .keyboardType(usingBackupCode ? .asciiCapable : .numberPad)
+                                    .textContentType(.oneTimeCode)
+                                    .textInputAutocapitalization(.never)
+                                    .autocorrectionDisabled()
+                                    .focused($focus, equals: .code)
+                                    .submitLabel(.go)
+                                    .onSubmit { Task { await logIn() } }
+                                Text("Open your authenticator app and type the 6 digit code for Contractorology Portal. Lost your phone? Type a backup code instead.")
+                                    .font(.footnote)
+                                    .foregroundStyle(Brand.steel)
+                                    .fixedSize(horizontal: false, vertical: true)
+                                Button(usingBackupCode ? "Use the 6 digit code" : "Use a backup code") {
+                                    usingBackupCode.toggle()
+                                    // The keyboard type only changes when the field gets focus again.
+                                    focus = nil
+                                    Task { @MainActor in focus = .code }
+                                }
+                                .font(.footnote.weight(.semibold))
+                                .foregroundStyle(Brand.lime)
+                            }
+                        }
 
                         Button {
                             Task { await logIn() }
@@ -124,10 +165,23 @@ struct LoginView: View {
         do {
             let response = try await session.api.login(
                 email: email.trimmingCharacters(in: .whitespacesAndNewlines),
-                password: password
+                password: password,
+                code: needsCode ? trimmedCode : nil
             )
             session.didAuthenticate(response)
+        } catch APIError.needsCode(let message) {
+            if needsCode {
+                // The code was wrong or used up: show the server's text and let them try again.
+                errorMessage = message
+                code = ""
+            } else {
+                // Email and password were right; ask for the login code.
+                needsCode = true
+            }
+            focus = .code
         } catch {
+            // 401 without needs_code (wrong email or password), 429 (too many tries) and everything
+            // else show the server's text as is. Nothing is retried automatically.
             errorMessage = userMessage(for: error)
         }
     }
