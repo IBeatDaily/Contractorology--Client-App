@@ -36,7 +36,6 @@ struct DeliveriesListView: View {
     @State private var filter: Filter
     @State private var search = ""
     @State private var companyId: String?
-    @State private var companies: [Company] = []
     @State private var deliveries: [Delivery]?
     @State private var loadError: String?
     @State private var errorMessage: String?
@@ -54,16 +53,23 @@ struct DeliveriesListView: View {
     var body: some View {
         content
             .safeAreaInset(edge: .top, spacing: 0) {
-                Picker("Show", selection: $filter) {
-                    ForEach(filters) { Text($0.title).tag($0) }
+                VStack(spacing: 0) {
+                    Picker("Show", selection: $filter) {
+                        ForEach(filters) { Text($0.title).tag($0) }
+                    }
+                    .pickerStyle(.segmented)
+                    .padding(.horizontal)
+                    .padding(.vertical, 8)
+                    if isAdmin {
+                        ClientFilterChip(companyId: $companyId)
+                    }
                 }
-                .pickerStyle(.segmented)
-                .padding(.horizontal)
-                .padding(.vertical, 8)
                 .background(Brand.background)
             }
             .background(Brand.background)
             .navigationTitle("Deliveries")
+            // Large titles vanish on the navy bar after the list updates; the inline title is reliable.
+            .navigationBarTitleDisplayMode(.inline)
             .brandNavigationBar()
             .searchable(text: $search, placement: .navigationBarDrawer(displayMode: .always), prompt: "Number, PO, job site, address")
             .toolbar { toolbarContent }
@@ -81,9 +87,6 @@ struct DeliveriesListView: View {
                     guard !Task.isCancelled else { return }
                     await load(quiet: true)
                 }
-            }
-            .task {
-                if isAdmin { await loadCompanies() }
             }
             .onChange(of: scenePhase) { _, phase in
                 if phase == .active { Task { await load(quiet: true) } }
@@ -151,19 +154,7 @@ struct DeliveriesListView: View {
     private var toolbarContent: some ToolbarContent {
         if isAdmin {
             ToolbarItem(placement: .topBarLeading) {
-                Menu {
-                    Picker("Customer", selection: $companyId) {
-                        Text("All customers").tag(String?.none)
-                        ForEach(companies) { company in
-                            Text(company.name ?? "Customer").tag(Optional(company.id))
-                        }
-                    }
-                } label: {
-                    Label("Customer", systemImage: companyId == nil
-                          ? "line.3.horizontal.decrease.circle"
-                          : "line.3.horizontal.decrease.circle.fill")
-                }
-                .accessibilityLabel("Filter by customer")
+                ClientFilterMenu(companyId: $companyId)
             }
             ToolbarItem(placement: .primaryAction) {
                 Button {
@@ -199,12 +190,6 @@ struct DeliveriesListView: View {
         guard let newCount else { return }
         if let list = try? await session.api.deliveries(status: "new", limit: 500) {
             newCount.wrappedValue = list.count
-        }
-    }
-
-    private func loadCompanies() async {
-        if let list = try? await session.api.adminCompanies() {
-            companies = list
         }
     }
 }

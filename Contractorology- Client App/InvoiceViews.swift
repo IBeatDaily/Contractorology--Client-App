@@ -15,6 +15,8 @@ struct InvoicesView: View {
     @Environment(\.scenePhase) private var scenePhase
 
     @State private var filter: Filter = .open
+    /// Filter to one client (from the cached client list).
+    @State private var companyId: String?
     @State private var invoices: [Invoice]?
     @State private var loadError: String?
     @State private var errorMessage: String?
@@ -32,19 +34,29 @@ struct InvoicesView: View {
     var body: some View {
         content
             .safeAreaInset(edge: .top, spacing: 0) {
-                Picker("Status", selection: $filter) {
-                    ForEach(Filter.allCases) { Text($0.title).tag($0) }
+                VStack(spacing: 0) {
+                    Picker("Status", selection: $filter) {
+                        ForEach(Filter.allCases) { Text($0.title).tag($0) }
+                    }
+                    .pickerStyle(.segmented)
+                    .padding(.horizontal)
+                    .padding(.vertical, 8)
+                    ClientFilterChip(companyId: $companyId)
                 }
-                .pickerStyle(.segmented)
-                .padding(.horizontal)
-                .padding(.vertical, 8)
                 .background(Brand.background)
             }
             .background(Brand.background)
             .navigationTitle("Invoices")
+            // Large titles vanish on the navy bar after the list updates; the inline title is reliable.
+            .navigationBarTitleDisplayMode(.inline)
             .brandNavigationBar()
             .searchable(text: $search, prompt: "Number or bill to")
-            .task(id: filter) { await load() }
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    ClientFilterMenu(companyId: $companyId)
+                }
+            }
+            .task(id: "\(filter.rawValue)|\(companyId ?? "")") { await load() }
             .refreshable { await load() }
             .onChange(of: scenePhase) { _, phase in
                 if phase == .active { Task { await load(quiet: true) } }
@@ -83,7 +95,25 @@ struct InvoicesView: View {
 
     private func load(quiet: Bool = false) async {
         do {
-            invoices = try await session.api.invoices(status: filter == .all ? nil : filter.rawValue)
+            let status = filter == .all ? nil : filter.rawValue
+            if let companyId {
+                // Invoices linked to the client, plus older ones not linked to any client whose
+                // Bill To name matches the client's name.
+                async let linkedRequest = session.api.invoices(status: status, companyId: companyId)
+                async let everyRequest = session.api.invoices(status: status)
+                let linked = try await linkedRequest
+                let every = try await everyRequest
+                let name = session.clients.client(id: companyId)?.name?.trimmed.lowercased()
+                let byName = every.filter { invoice in
+                    guard invoice.companyId == nil, let name, !name.isEmpty else { return false }
+                    return invoice.billToName?.trimmed.lowercased() == name
+                }
+                let linkedIds = Set(linked.map(\.id))
+                invoices = (linked + byName.filter { !linkedIds.contains($0.id) })
+                    .sorted { ($0.number ?? 0) > ($1.number ?? 0) }
+            } else {
+                invoices = try await session.api.invoices(status: status)
+            }
             loadError = nil
         } catch {
             guard let message = userMessage(for: error) else { return }

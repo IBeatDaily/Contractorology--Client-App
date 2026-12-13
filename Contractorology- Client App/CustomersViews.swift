@@ -2,127 +2,242 @@ import SwiftUI
 
 // MARK: - Customers list (admin)
 
+/// The shared client list: same search and sort as the picker, Add new client at the top,
+/// and a Show archived switch with Restore buttons.
 struct CustomersView: View {
     @Environment(AppSession.self) private var session
 
-    @State private var companies: [Company]?
-    @State private var loadError: String?
-    @State private var errorMessage: String?
     @State private var search = ""
-    @State private var showAdd = false
+    @State private var showArchived = false
+    @State private var loadingArchived = false
+    @State private var archivedError: String?
+    @State private var restoring: Set<String> = []
+    @State private var errorMessage: String?
+    @State private var form: ClientFormView.Mode?
+    /// A client just added (or picked from the duplicate sheet): opens its detail.
+    @State private var opened: Company?
+    @State private var approving: InviteRequest?
+    @State private var dismissCandidate: InviteRequest?
 
-    private var filtered: [Company] {
-        let list = companies ?? []
+    private var store: ClientStore { session.clients }
+    private var requestStore: InviteRequestStore { session.inviteRequests }
+
+    /// Archived clients the cache knows about, matching the search, A to Z.
+    private var archivedResults: [Company] {
         let q = search.trimmed
-        guard !q.isEmpty else { return list }
-        return list.filter {
-            ($0.name ?? "").localizedCaseInsensitiveContains(q) || ($0.address ?? "").localizedCaseInsensitiveContains(q)
-        }
+        return store.clients
+            .filter(\.isArchived)
+            .filter { c in
+                q.isEmpty || [c.name, c.billingAttn, c.billingEmail, c.phone]
+                    .contains { ($0 ?? "").localizedCaseInsensitiveContains(q) }
+            }
+            .sorted { ($0.name ?? "").localizedStandardCompare($1.name ?? "") == .orderedAscending }
     }
 
     var body: some View {
-        Group {
-            if let companies {
-                List {
-                    Section {
-                        NavigationLink {
-                            AdminInvitesView()
-                        } label: {
-                            Label("Invites", systemImage: "envelope.open")
-                        }
-                    }
-                    .brandRow()
-
-                    Section {
-                        ForEach(filtered) { company in
-                            NavigationLink(value: CompanyRoute(company: company)) {
-                                CompanyRow(company: company)
-                            }
-                        }
-                    } header: {
-                        Text("\(companies.count) customers")
-                    }
-                    .brandRow()
-                }
-                .listStyle(.insetGrouped)
-                .brandListBackground()
-                .overlay {
-                    if companies.isEmpty {
-                        EmptyStateView(title: "No customers yet", systemImage: "building.2",
-                                       message: "Send an invite, or add a customer with no login.")
-                    } else if filtered.isEmpty {
-                        ContentUnavailableView.search(text: search)
-                    }
-                }
-            } else if let loadError {
-                ErrorStateView(message: loadError) { Task { await load() } }
-            } else {
-                LoadingStateView(text: "Loading customers…")
-            }
-        }
+        // Always a list, so invite requests show even while the client list is loading or failed.
+        list(all: store.activeClients)
         .background(Brand.background)
         .navigationTitle("Customers")
+        // Large titles vanish on the navy bar after the list updates; the inline title is reliable.
+        .navigationBarTitleDisplayMode(.inline)
         .brandNavigationBar()
-        .searchable(text: $search, prompt: "Search customers")
-        .toolbar {
-            ToolbarItem(placement: .primaryAction) {
-                Button {
-                    showAdd = true
+        .searchable(text: $search, prompt: "Name, contact, email or phone")
+        .task {
+            async let requests: Void = requestStore.refresh()
+            await store.refresh()
+            await requests
+        }
+        .task(id: showArchived) {
+            if showArchived { await loadArchived() }
+        }
+        .refreshable {
+            async let requests: Void = requestStore.refresh()
+            await store.refresh()
+            if showArchived { await loadArchived() }
+            await requests
+        }
+        .errorAlert($errorMessage)
+        .sheet(item: $approving) { request in
+            ApproveInviteRequestSheet(request: request)
+        }
+        .confirmationDialog(
+            "Dismiss the request from \(dismissCandidate?.name ?? "this person")?",
+            isPresented: Binding(get: { dismissCandidate != nil }, set: { if !$0 { dismissCandidate = nil } }),
+            titleVisibility: .visible
+        ) {
+            Button("Dismiss request", role: .destructive) {
+                if let request = dismissCandidate { Task { await dismissRequest(request) } }
+            }
+        } message: {
+            Text("Nothing is sent to them.")
+        }
+        .sheet(item: $form) { mode in
+            ClientFormView(mode: mode) { saved in
+                form = nil
+                opened = saved
+            }
+        }
+        .navigationDestination(item: $opened) { company in
+            CustomerDetailView(company: company)
+        }
+    }
+
+    private func list(all: [Company]) -> some View {
+        let results = store.matching(search)
+        return List {
+            if !requestStore.requests.isEmpty {
+                Section {
+                    ForEach(requestStore.requests) { request in
+                        InviteRequestRow(request: request) {
+                            approving = request
+                        } onDismiss: {
+                            dismissCandidate = request
+                        }
+                    }
+                } header: {
+                    Text("Invite requests")
+                }
+                .brandRow()
+            }
+
+            Section {
+                NavigationLink {
+                    AdminInvitesView()
                 } label: {
-                    Label("Add customer", systemImage: "plus")
+                    Label("Invites", systemImage: "envelope.open")
+                }
+                Toggle(isOn: $showArchived) {
+                    Label("Show archived", systemImage: "archivebox")
                 }
             }
-        }
-        .task { await load() }
-        .refreshable { await load() }
-        .errorAlert($errorMessage)
-        .sheet(isPresented: $showAdd) {
-            AddCustomerView {
-                showAdd = false
-                Task { await load() }
+            .brandRow()
+
+            if all.isEmpty && !store.hasLoaded {
+                Section {
+                    if let error = store.refreshError, !store.isRefreshing {
+                        VStack(alignment: .leading, spacing: 8) {
+                            Text(error).foregroundStyle(Brand.danger)
+                            Button("Try again") { Task { await store.refresh() } }
+                        }
+                    } else {
+                        HStack(spacing: 12) {
+                            ProgressView()
+                            Text("Loading customers…").foregroundStyle(Brand.secondaryText)
+                        }
+                    }
+                }
+                .brandRow()
+            } else if all.isEmpty {
+                Section {
+                    NoClientsView { form = .add(prefillName: search.trimmed) }
+                }
+                .brandRow()
+            } else {
+                Section {
+                    AddNewClientRow { form = .add(prefillName: search.trimmed) }
+                }
+
+                Section {
+                    ForEach(results) { company in
+                        NavigationLink(value: CompanyRoute(company: company)) {
+                            ClientRow(company: company, showsActivity: true)
+                        }
+                    }
+                    if results.isEmpty {
+                        Text("No clients match “\(search.trimmed)”.")
+                            .foregroundStyle(Brand.secondaryText)
+                    }
+                } header: {
+                    Text(all.count == 1 ? "1 client" : "\(all.count) clients")
+                } footer: {
+                    if let error = store.refreshError {
+                        Text("Showing your saved list. \(error)")
+                    }
+                }
+                .brandRow()
+            }
+
+            if showArchived {
+                archivedSection
             }
         }
+        .listStyle(.insetGrouped)
+        .brandListBackground()
     }
 
-    private func load() async {
+    private var archivedSection: some View {
+        Section {
+            let archived = archivedResults
+            if loadingArchived && archived.isEmpty {
+                ProgressView().frame(maxWidth: .infinity)
+            } else if let archivedError, archived.isEmpty {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text(archivedError).foregroundStyle(Brand.danger)
+                    Button("Try again") { Task { await loadArchived() } }
+                }
+            } else if archived.isEmpty {
+                Text("No archived clients.")
+                    .foregroundStyle(Brand.secondaryText)
+            }
+            ForEach(archived) { company in
+                HStack(spacing: 12) {
+                    ClientRow(company: company)
+                    Button {
+                        Task { await restore(company) }
+                    } label: {
+                        if restoring.contains(company.id) {
+                            ProgressView()
+                        } else {
+                            Text("Restore")
+                        }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(Brand.lime)
+                    .foregroundStyle(Brand.navy)
+                    .disabled(restoring.contains(company.id))
+                }
+            }
+        } header: {
+            Text("Archived")
+        } footer: {
+            Text("Archived clients are hidden from your pickers. Restore puts them back.")
+        }
+        .brandRow()
+    }
+
+    private func loadArchived() async {
+        loadingArchived = true
+        defer { loadingArchived = false }
         do {
-            companies = try await session.api.adminCompanies()
-            loadError = nil
+            _ = try await store.loadArchived()
+            archivedError = nil
         } catch {
-            guard let message = userMessage(for: error) else { return }
-            if companies == nil { loadError = message } else { errorMessage = message }
+            if let message = userMessage(for: error) { archivedError = message }
         }
     }
-}
 
-struct CompanyRow: View {
-    let company: Company
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 4) {
-            HStack {
-                Text(company.name ?? "Customer")
-                    .font(.headline)
-                Spacer()
-                Text(company.billingLabel)
-                    .font(.caption.weight(.semibold))
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 3)
-                    .background(Capsule().fill(company.isDayRate ? Brand.steel : Brand.steel.opacity(0.2)))
-                    .foregroundStyle(company.isDayRate ? .white : .primary)
-            }
-            HStack(spacing: 12) {
-                Label("\(company.activeCount ?? 0) active", systemImage: "shippingbox")
-                    .foregroundStyle((company.activeCount ?? 0) > 0 ? Brand.limeText : Brand.secondaryText)
-                Label("\(company.deliveryCount ?? 0) total", systemImage: "tray.full")
-                Label("\(company.userCount ?? 0)", systemImage: "person")
-                    .accessibilityLabel("\(company.userCount ?? 0) people")
-            }
-            .font(.caption)
-            .foregroundStyle(Brand.secondaryText)
+    private func dismissRequest(_ request: InviteRequest) async {
+        do {
+            try await session.api.dismissInviteRequest(id: request.id)
+            requestStore.remove(id: request.id)
+        } catch let error as APIError where error.isOffline {
+            errorMessage = "You need signal to dismiss a request."
+        } catch {
+            errorMessage = userMessage(for: error)
         }
-        .padding(.vertical, 2)
-        .accessibilityElement(children: .combine)
+    }
+
+    private func restore(_ company: Company) async {
+        restoring.insert(company.id)
+        defer { restoring.remove(company.id) }
+        do {
+            _ = try await store.update(id: company.id, ["archived": false])
+        } catch let error as APIError where error.isOffline {
+            errorMessage = "You need signal to restore a client."
+        } catch {
+            errorMessage = userMessage(for: error)
+        }
     }
 }
 
@@ -132,8 +247,12 @@ struct CustomerDetailView: View {
     let company: Company
 
     @Environment(AppSession.self) private var session
+    @Environment(\.dismiss) private var dismiss
 
     @State private var current: Company?
+    @State private var confirmArchive = false
+    @State private var archiving = false
+    @State private var inviting = false
     @State private var name = ""
     @State private var phone = ""
     @State private var address = ""
@@ -209,11 +328,20 @@ struct CustomerDetailView: View {
             .brandRow()
 
             Section {
-                if let users {
-                    if users.isEmpty {
-                        Text("No portal logins. Send an invite from Customers › Invites.")
-                            .foregroundStyle(Brand.secondaryText)
+                if hasNoLogins {
+                    Text("No portal logins yet.")
+                        .foregroundStyle(Brand.secondaryText)
+                    Button {
+                        Task { await invite() }
+                    } label: {
+                        HStack {
+                            Label("Invite to the portal", systemImage: "envelope.badge")
+                            if inviting { Spacer(); ProgressView() }
+                        }
                     }
+                    .disabled(inviting)
+                }
+                if let users {
                     ForEach(users) { user in
                         PersonRow(user: user)
                             .swipeActions(edge: .trailing, allowsFullSwipe: false) {
@@ -254,6 +382,35 @@ struct CustomerDetailView: View {
                 }
                 .brandRow()
             }
+
+            Section {
+                if current?.isArchived == true {
+                    Button {
+                        Task { await setArchived(false) }
+                    } label: {
+                        HStack {
+                            Text("Restore client")
+                            if archiving { Spacer(); ProgressView() }
+                        }
+                    }
+                    .disabled(archiving)
+                } else {
+                    Button(role: .destructive) {
+                        confirmArchive = true
+                    } label: {
+                        HStack {
+                            Text("Archive client")
+                            if archiving { Spacer(); ProgressView() }
+                        }
+                    }
+                    .disabled(archiving)
+                }
+            } footer: {
+                Text(current?.isArchived == true
+                     ? "This client is archived and hidden from your pickers."
+                     : "They'll be hidden from your pickers. Nothing is deleted.")
+            }
+            .brandRow()
         }
         .listStyle(.insetGrouped)
         .brandListBackground()
@@ -261,7 +418,7 @@ struct CustomerDetailView: View {
         .navigationBarTitleDisplayMode(.inline)
         .brandNavigationBar()
         .task {
-            if current == nil { fill(company) }
+            if current == nil { fill(session.clients.client(id: company.id) ?? company) }
             await loadRelated()
         }
         .refreshable { await loadRelated() }
@@ -280,6 +437,11 @@ struct CustomerDetailView: View {
             }
         } message: {
             Text("They won't be able to log in. You can restore them later.")
+        }
+        .confirmationDialog("Archive this client?", isPresented: $confirmArchive, titleVisibility: .visible) {
+            Button("Archive client", role: .destructive) { Task { await setArchived(true) } }
+        } message: {
+            Text("They'll be hidden from your pickers. Nothing is deleted.")
         }
         .sheet(isPresented: $showNewDelivery, onDismiss: { Task { await loadRelated() } }) {
             NavigationStack {
@@ -310,11 +472,46 @@ struct CustomerDetailView: View {
         }
     }
 
+    /// No portal logins: nobody active in the loaded people list (removed or deleted people don't count),
+    /// or `user_count` if the list couldn't load.
+    private var hasNoLogins: Bool {
+        if let users { return !users.contains(where: \.isActive) }
+        return sectionError == nil ? false : (current?.userCount ?? 0) == 0
+    }
+
+    /// POST /admin/invites for this client (so the person joins it rather than making a new company),
+    /// then share the link.
+    private func invite() async {
+        inviting = true
+        defer { inviting = false }
+        do {
+            let note = (current?.name ?? company.name ?? "").trimmed
+            let created = try await session.api.createAdminInvite(note: note, companyId: company.id)
+            share = ShareItem(TeamView.inviteMessage(created.link))
+        } catch {
+            errorMessage = userMessage(for: error)
+        }
+    }
+
+    private func setArchived(_ archived: Bool) async {
+        archiving = true
+        defer { archiving = false }
+        do {
+            let updated = try await session.clients.update(id: company.id, ["archived": archived])
+            current = updated
+            if archived { dismiss() }
+        } catch let error as APIError where error.isOffline {
+            errorMessage = archived ? "You need signal to archive a client." : "You need signal to restore a client."
+        } catch {
+            errorMessage = userMessage(for: error)
+        }
+    }
+
     private func save() async {
         saving = true
         defer { saving = false }
         do {
-            let updated = try await session.api.updateAdminCompany(id: company.id, [
+            let updated = try await session.clients.update(id: company.id, [
                 "name": name.trimmed,
                 "phone": phone.trimmed,
                 "address": address.trimmed,
@@ -358,98 +555,7 @@ struct CustomerDetailView: View {
     }
 }
 
-// MARK: - Add customer (no login)
 
-struct AddCustomerView: View {
-    let onCreated: () -> Void
-
-    @Environment(AppSession.self) private var session
-    @Environment(\.dismiss) private var dismiss
-
-    @State private var name = ""
-    @State private var address = ""
-    @State private var phone = ""
-    @State private var billingEmail = ""
-    @State private var billingAttn = ""
-    @State private var billing = "per_delivery"
-    @State private var termsDays = 10
-    @State private var saving = false
-    @State private var errorMessage: String?
-
-    var body: some View {
-        NavigationStack {
-            Form {
-                Section {
-                    TextField("Customer name (required)", text: $name)
-                    TextField("Address", text: $address, axis: .vertical)
-                    TextField("Phone", text: $phone)
-                        .keyboardType(.phonePad)
-                } footer: {
-                    Text("For single delivery customers with no portal login. You enter their deliveries yourself.")
-                }
-                .brandRow()
-
-                Section("Billing") {
-                    TextField("Billing email", text: $billingEmail)
-                        .keyboardType(.emailAddress)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-                    TextField("Billing attention", text: $billingAttn)
-                    Picker("Billing", selection: $billing) {
-                        Text("Per delivery").tag("per_delivery")
-                        Text("Day rate").tag("day_rate")
-                    }
-                    Stepper("Terms: \(termsDays) days", value: $termsDays, in: 0...120)
-                }
-                .brandRow()
-
-                Section {
-                    Button {
-                        Task { await create() }
-                    } label: {
-                        HStack {
-                            if saving { ProgressView().tint(Brand.navy) }
-                            Text("Add customer")
-                        }
-                    }
-                    .buttonStyle(LimeButtonStyle())
-                    .disabled(name.trimmed.isEmpty || saving)
-                }
-                .listRowBackground(Color.clear)
-                .listRowInsets(EdgeInsets())
-            }
-            .brandListBackground()
-            .navigationTitle("Add customer")
-            .navigationBarTitleDisplayMode(.inline)
-            .brandNavigationBar()
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("Cancel") { dismiss() }
-                }
-            }
-            .errorAlert($errorMessage)
-        }
-    }
-
-    private func create() async {
-        saving = true
-        defer { saving = false }
-        do {
-            _ = try await session.api.createAdminCompany([
-                "name": name.trimmed,
-                "address": address.trimmed,
-                "phone": phone.trimmed,
-                "billing_email": billingEmail.trimmed,
-                "billing_attn": billingAttn.trimmed,
-                "billing": billing,
-                "terms_days": termsDays,
-            ])
-            onCreated()
-        } catch {
-            errorMessage = userMessage(for: error)
-        }
-    }
-}
 
 // MARK: - Invites (admin)
 

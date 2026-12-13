@@ -73,14 +73,16 @@ struct DeliveryFormView: View {
     @State private var rush = false
     @State private var afterHours = false
     @State private var extraStops = 0
-    @State private var companyId: String?
+    /// Admin create: the client this delivery is for.
+    @State private var client: Company?
+    /// What the last picked client put in the pickup, so picking another client can replace it.
+    @State private var autoFilledPickup: (name: String, address: String)?
 
     // Supporting state
     @State private var miles: Double?
     @State private var calculatingMiles = false
     @State private var rates: Rates?
     @State private var showsPrices = false
-    @State private var companies: [Company] = []
     @State private var prepared = false
     @State private var prepareError: String?
     @State private var original: (pickup: String, dropoff: String)?
@@ -103,7 +105,7 @@ struct DeliveryFormView: View {
     }
 
     private var canSubmit: Bool {
-        !dropoff.text.trimmed.isEmpty && !saving && (!isAdminCreate || companyId != nil)
+        !dropoff.text.trimmed.isEmpty && !saving && (!isAdminCreate || client != nil)
     }
 
     private var routeKey: String { "\(pickup.coordinateKey)|\(dropoff.coordinateKey)" }
@@ -148,23 +150,15 @@ struct DeliveryFormView: View {
     // MARK: Form
 
     private var form: some View {
+        ScrollViewReader { proxy in
         Form {
             if isAdminCreate {
                 Section("Customer") {
-                    Picker("Customer", selection: $companyId) {
-                        Text("Pick a customer").tag(String?.none)
-                        ForEach(companies) { company in
-                            Text(company.name ?? "Customer").tag(Optional(company.id))
+                    ClientPickerField(selection: $client)
+                        .onChange(of: client?.id) { _, _ in
+                            guard let client else { return }
+                            fillPickup(from: client)
                         }
-                    }
-                    .onChange(of: companyId) { _, id in
-                        guard let company = companies.first(where: { $0.id == id }) else { return }
-                        showsPrices = true
-                        if pickup.text.trimmed.isEmpty {
-                            pickupName = company.name ?? ""
-                            pickup = AddressValue(text: company.address ?? "")
-                        }
-                    }
                 }
                 .brandRow()
             }
@@ -260,6 +254,7 @@ struct DeliveryFormView: View {
                     }
                 } header: {
                     Text("Price")
+                        .id("price")
                 } footer: {
                     if estimate != nil {
                         Text("Estimate, final price may vary.")
@@ -287,6 +282,16 @@ struct DeliveryFormView: View {
         }
         .brandListBackground()
         .scrollDismissesKeyboard(.interactively)
+        .task {
+            #if DEBUG
+            // Screenshot mode: show the price estimate.
+            if DemoMode.isOn && DemoMode.screen == "newDeliveryEstimate" {
+                try? await Task.sleep(for: .milliseconds(400))
+                proxy.scrollTo("price", anchor: .center)
+            }
+            #endif
+        }
+        }
     }
 
     // MARK: Loading
@@ -310,13 +315,17 @@ struct DeliveryFormView: View {
                     pickupName = company.name ?? ""
                     pickup = AddressValue(text: company.address ?? "")
                 }
+                #if DEBUG
+                if DemoMode.isOn { fillDemoBooking() }
+                #endif
             case .adminCreate:
-                companies = try await session.api.adminCompanies()
                 showsPrices = true
-                if let preset = companies.first(where: { $0.id == presetCompanyId }) {
-                    companyId = preset.id
-                    pickupName = preset.name ?? ""
-                    pickup = AddressValue(text: preset.address ?? "")
+                if let presetCompanyId {
+                    // From a customer's detail screen: use the cached client, or fetch that one client.
+                    var preset = session.clients.client(id: presetCompanyId)
+                    if preset == nil { preset = try? await session.api.adminCompany(id: presetCompanyId) }
+                    client = preset
+                    if let preset { fillPickup(from: preset) }
                 }
             case .edit(let d, let isAdmin):
                 fill(from: d)
@@ -326,6 +335,17 @@ struct DeliveryFormView: View {
         } catch {
             if let message = userMessage(for: error) { prepareError = message }
         }
+    }
+
+    /// Picking a client fills the pickup name and address from the client. Each field is only replaced
+    /// if it's empty or still holds what the last picked client put there, so anything the admin typed stays.
+    private func fillPickup(from client: Company) {
+        let nameUntouched = pickupName.trimmed.isEmpty || pickupName == autoFilledPickup?.name
+        let addressUntouched = pickup.text.trimmed.isEmpty || pickup.text == autoFilledPickup?.address
+        if nameUntouched { pickupName = client.name ?? "" }
+        if addressUntouched { pickup = AddressValue(text: client.address ?? "") }
+        autoFilledPickup = (nameUntouched ? pickupName : autoFilledPickup?.name ?? "",
+                            addressUntouched ? pickup.text : autoFilledPickup?.address ?? "")
     }
 
     private func fill(from d: Delivery) {
@@ -353,7 +373,34 @@ struct DeliveryFormView: View {
         original = (d.pickupAddress ?? "", d.dropoffAddress ?? "")
     }
 
+    #if DEBUG
+    /// Screenshot mode: a realistic booking with both addresses picked and route miles filled in.
+    private func fillDemoBooking() {
+        let pickupText = "2400 NW Front Ave, Portland, OR 97209"
+        let dropoffText = "7200 SW Hunziker St, Tigard, OR 97223"
+        pickupName = "Cascade Supply Co."
+        pickup = AddressValue(text: pickupText, latitude: 45.5401, longitude: -122.6964, pickedText: pickupText)
+        pickupContact = "Will at the counter"
+        pickupPhone = "(503) 555-0100"
+        poNumber = "PO 7744"
+        dropoffName = "Tigard warehouse expansion"
+        dropoff = AddressValue(text: dropoffText, latitude: 45.4220, longitude: -122.7633, pickedText: dropoffText)
+        dropoffContact = "Joe (foreman)"
+        dropoffPhone = "(503) 555-0187"
+        requestedDate = Calendar.current.date(byAdding: .day, value: 1, to: Date()) ?? Date()
+        requestedWindow = "Before 10am"
+        items = "12 sticks 4 in ABS, 2 boxes fittings"
+        notes = "Gate code 4512"
+        signatureRequired = true
+        loadType = .pipeRack
+        miles = 11.6
+    }
+    #endif
+
     private func updateMiles() async {
+        #if DEBUG
+        if DemoMode.isOn { return }
+        #endif
         guard pickup.hasCoordinate, dropoff.hasCoordinate else {
             miles = nil
             return
@@ -409,7 +456,7 @@ struct DeliveryFormView: View {
             }
         }
 
-        if isAdminCreate, let companyId { body["company_id"] = companyId }
+        if isAdminCreate, let client { body["company_id"] = client.id }
         return body
     }
 
@@ -466,7 +513,7 @@ struct DeliveryFormView: View {
         afterHours = false
         extraStops = 0
         miles = nil
-        if isAdminCreate { companyId = nil }
+        if isAdminCreate { client = nil }
     }
 }
 

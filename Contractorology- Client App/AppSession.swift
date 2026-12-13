@@ -17,6 +17,10 @@ final class AppSession {
     var signedOutNotice: String?
 
     let api = APIClient.shared
+    /// Admin only: the cached shared client list used by every customer picker.
+    let clients = ClientStore(api: APIClient.shared)
+    /// Admin only: new invite requests (Customers tab section and badge).
+    let inviteRequests = InviteRequestStore(api: APIClient.shared)
 
     init() {
         api.onUnauthorized = { [weak self] in
@@ -25,6 +29,8 @@ final class AppSession {
                 self.signedOutNotice = "You've been signed out. Please log in again."
             }
             self.phase = .loggedOut
+            self.clients.clear()
+            self.inviteRequests.clear()
         }
     }
 
@@ -35,6 +41,12 @@ final class AppSession {
 
     /// On launch: if a token exists, check it with GET /me and route by role.
     func start() async {
+        #if DEBUG
+        if DemoMode.isOn {
+            phase = DemoMode.screen == "login" ? .loggedOut : .loggedIn(DemoMode.user)
+            return
+        }
+        #endif
         guard api.token != nil else {
             phase = .loggedOut
             return
@@ -68,6 +80,8 @@ final class AppSession {
 
     func signOutLocally() {
         api.setToken(nil)
+        clients.clear()
+        inviteRequests.clear()
         phase = .loggedOut
     }
 }

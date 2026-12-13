@@ -194,7 +194,8 @@ struct DeliveryDetailView: View {
                         .font(.subheadline)
                 }
                 if let po = d.poNumber?.nilIfBlank {
-                    Label("PO \(po)", systemImage: "number")
+                    // Customers often type "PO 7731" themselves; don't show "PO PO 7731".
+                    Label(po.uppercased().hasPrefix("PO") ? po : "PO \(po)", systemImage: "number")
                         .font(.subheadline)
                 }
             }

@@ -12,6 +12,7 @@ struct LoginView: View {
     @State private var errorMessage: String?
     @State private var showForgot = false
     @State private var showInvite = false
+    @State private var showRequestAccess = false
     @FocusState private var focus: Field?
 
     private enum Field { case email, password }
@@ -82,6 +83,15 @@ struct LoginView: View {
                         Button("Have an invite?") { showInvite = true }
                             .font(.headline)
                             .foregroundStyle(Brand.lime)
+                        HStack(spacing: 4) {
+                            Text("No invite yet?")
+                                .foregroundStyle(Brand.steel)
+                            Button("Request access") { showRequestAccess = true }
+                                .fontWeight(.semibold)
+                                .foregroundStyle(Brand.lime)
+                        }
+                        .font(.footnote)
+                        .padding(.top, 6)
                     }
                     .padding(.top, 8)
                     .padding(.bottom, 32)
@@ -99,6 +109,11 @@ struct LoginView: View {
         }
         .sheet(isPresented: $showInvite) {
             InviteSignupView()
+        }
+        .sheet(isPresented: $showRequestAccess) {
+            // The request form uses a Cloudflare human check that only works in a browser.
+            SafariView(url: Contact.requestAccessURL)
+                .ignoresSafeArea()
         }
     }
 

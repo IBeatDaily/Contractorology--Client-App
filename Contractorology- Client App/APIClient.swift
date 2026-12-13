@@ -224,9 +224,21 @@ nonisolated struct Company: Codable, Identifiable, Hashable, Sendable {
     let deliveryCount: Int?
     let activeCount: Int?
     let createdAt: String?
+    // Shared client list fields (GET /admin/companies).
+    let archived: FlexBool?
+    let updatedAt: String?
+    let lastDeliveryAt: String?
+    let lastInvoiceDate: String?
 
     var isDayRate: Bool { billing == "day_rate" }
     var billingLabel: String { isDayRate ? "Day rate" : "Per delivery" }
+    var isArchived: Bool { archived?.value ?? false }
+}
+
+/// GET /admin/companies: the clients plus the cursor for the next `updated_since`.
+nonisolated struct CompaniesPage: Codable, Sendable {
+    let companies: [Company]
+    let serverTime: String?
 }
 
 nonisolated struct CompanyUser: Codable, Identifiable, Hashable, Sendable {
@@ -277,6 +289,45 @@ nonisolated struct InviteCreated: Codable, Sendable {
     let code: String
     let link: String
 }
+
+/// Someone asking for portal access (from the website or the portal's Request access form).
+nonisolated struct InviteRequest: Codable, Identifiable, Hashable, Sendable {
+    let id: String
+    let name: String?
+    let company: String?
+    let email: String?
+    let phone: String?
+    let message: String?
+    let source: String?
+    let status: String?
+    let companyId: String?
+    let companyName: String?
+    let inviteCode: String?
+    let hasLogin: FlexBool?
+    let createdAt: String?
+    let handledAt: String?
+
+    var alreadyHasLogin: Bool { hasLogin?.value ?? false }
+}
+
+/// POST /admin/invite-requests/{id}/approve.
+nonisolated struct InviteApproval: Codable, Sendable {
+    nonisolated struct Emailed: Codable, Sendable {
+        let sent: FlexBool?
+        let skipped: FlexBool?
+        let error: String?
+    }
+
+    let code: String?
+    let link: String?
+    let company: Company?
+    let role: String?
+    let emailed: Emailed?
+
+    var wasEmailed: Bool { emailed?.sent?.value ?? false }
+}
+
+nonisolated struct InviteRequestsEnvelope: Codable, Sendable { let requests: [InviteRequest] }
 
 nonisolated struct InviteCheck: Codable, Sendable {
     let code: String?
@@ -452,13 +503,17 @@ private nonisolated struct UserEnvelope: Codable, Sendable { let user: User }
 private nonisolated struct DeliveriesEnvelope: Codable, Sendable { let deliveries: [Delivery] }
 private nonisolated struct DeliveryEnvelope: Codable, Sendable { let delivery: Delivery }
 private nonisolated struct RatesEnvelope: Codable, Sendable { let rates: Rates }
-private nonisolated struct CompaniesEnvelope: Codable, Sendable { let companies: [Company] }
 private nonisolated struct CompanyEnvelope: Codable, Sendable { let company: Company }
 private nonisolated struct UsersEnvelope: Codable, Sendable { let users: [CompanyUser] }
 private nonisolated struct InvitesEnvelope: Codable, Sendable { let invites: [Invite] }
 private nonisolated struct InvoicesEnvelope: Codable, Sendable { let invoices: [Invoice] }
 private nonisolated struct InvoiceEnvelope: Codable, Sendable { let invoice: Invoice }
 private nonisolated struct ErrorEnvelope: Codable, Sendable { let error: String? }
+/// The 409 body from POST /admin/companies when the client looks like one that already exists.
+private nonisolated struct DuplicateEnvelope: Codable, Sendable {
+    let duplicate: FlexBool?
+    let matches: [Company]?
+}
 private nonisolated struct Empty: Codable, Sendable {}
 
 // MARK: - Errors
@@ -470,18 +525,28 @@ enum APIError: LocalizedError {
     case unauthorized(String)
     case network(String)
     case decoding(String)
+    /// 409 from POST /admin/companies: a client like this already exists. Nothing was saved.
+    case duplicate(message: String, matches: [Company])
 
     var status: Int? {
         switch self {
         case .server(let status, _): status
         case .unauthorized: 401
+        case .duplicate: 409
         default: nil
         }
     }
 
+    /// The request never reached the server (no signal, airplane mode, server down).
+    var isOffline: Bool {
+        if case .network = self { return true }
+        return false
+    }
+
     var errorDescription: String? {
         switch self {
-        case .server(_, let message), .unauthorized(let message), .network(let message), .decoding(let message):
+        case .server(_, let message), .unauthorized(let message), .network(let message), .decoding(let message),
+             .duplicate(let message, _):
             message
         }
     }
@@ -569,6 +634,25 @@ final class APIClient {
         body: JSONBody? = nil,
         authorized: Bool = true
     ) async throws -> (Data, HTTPURLResponse) {
+        #if DEBUG
+        if DemoMode.isOn {
+            // Screenshot mode: answer from sample data, never touch the server.
+            try await Task.sleep(for: .milliseconds(150))
+            guard let (data, status) = DemoMode.response(method: method, path: path, query: query, body: body),
+                  let response = HTTPURLResponse(url: Self.baseURL, statusCode: status, httpVersion: nil, headerFields: nil) else {
+                throw APIError.server(status: 404, message: "Not available in screenshot mode.")
+            }
+            if !(200..<300).contains(status) {
+                let message = (try? decoder.decode(ErrorEnvelope.self, from: data))?.error ?? "Error \(status)"
+                if status == 409, let dup = try? decoder.decode(DuplicateEnvelope.self, from: data),
+                   dup.duplicate?.value == true {
+                    throw APIError.duplicate(message: message, matches: dup.matches ?? [])
+                }
+                throw APIError.server(status: status, message: message)
+            }
+            return (data, response)
+        }
+        #endif
         guard let url = url(for: path, query: query) else {
             throw APIError.network("That address doesn't look right.")
         }
@@ -610,6 +694,11 @@ final class APIClient {
                 setToken(nil)
                 onUnauthorized?()
                 throw APIError.unauthorized(message)
+            }
+            if http.statusCode == 409,
+               let dup = try? decoder.decode(DuplicateEnvelope.self, from: data),
+               dup.duplicate?.value == true {
+                throw APIError.duplicate(message: message, matches: dup.matches ?? [])
             }
             throw APIError.server(status: http.statusCode, message: message)
         }
@@ -776,8 +865,17 @@ final class APIClient {
 
     // MARK: Admin: customers, people, invites
 
-    func adminCompanies() async throws -> [Company] {
-        try await send("GET", "/admin/companies", as: CompaniesEnvelope.self).companies
+    /// The shared client list. With `updatedSince`, only clients changed since then (archived ones included).
+    /// With `includeArchived`, the full list including archived clients.
+    func adminCompanies(updatedSince: String? = nil, includeArchived: Bool = false) async throws -> CompaniesPage {
+        try await send("GET", "/admin/companies", query: [
+            "updated_since": updatedSince,
+            "include_archived": includeArchived ? "1" : nil,
+        ])
+    }
+
+    func adminCompany(id: String) async throws -> Company {
+        try await send("GET", "/admin/companies/\(id)", as: CompanyEnvelope.self).company
     }
 
     func updateAdminCompany(id: String, _ body: JSONBody) async throws -> Company {
@@ -808,8 +906,32 @@ final class APIClient {
         try await send("GET", "/admin/invites", as: InvitesEnvelope.self).invites
     }
 
-    func createAdminInvite(note: String) async throws -> InviteCreated {
-        try await send("POST", "/admin/invites", body: note.isEmpty ? [:] : ["note": note])
+    /// A new customer invite, or with `companyId` an invite to join that existing client
+    /// (the server makes them the owner if the client has no logins yet).
+    func createAdminInvite(note: String, companyId: String? = nil) async throws -> InviteCreated {
+        var body: JSONBody = [:]
+        if !note.isEmpty { body["note"] = note }
+        if let companyId { body["company_id"] = companyId }
+        return try await send("POST", "/admin/invites", body: body)
+    }
+
+    // MARK: Admin: invite requests
+
+    func inviteRequests(status: String? = nil) async throws -> [InviteRequest] {
+        try await send("GET", "/admin/invite-requests", query: ["status": status],
+                       as: InviteRequestsEnvelope.self).requests
+    }
+
+    /// Throws `APIError.duplicate` when making a new client would duplicate an existing one.
+    func approveInviteRequest(id: String, companyId: String?, allowDuplicate: Bool = false) async throws -> InviteApproval {
+        var body: JSONBody = [:]
+        if let companyId { body["company_id"] = companyId }
+        if allowDuplicate { body["allow_duplicate"] = true }
+        return try await send("POST", "/admin/invite-requests/\(id)/approve", body: body)
+    }
+
+    func dismissInviteRequest(id: String) async throws {
+        _ = try await data("POST", "/admin/invite-requests/\(id)/dismiss")
     }
 
     func deleteAdminInvite(code: String) async throws {
@@ -829,8 +951,9 @@ final class APIClient {
 
     // MARK: Admin: invoices
 
-    func invoices(status: String?) async throws -> [Invoice] {
-        try await send("GET", "/invoices", query: ["status": status], as: InvoicesEnvelope.self).invoices
+    func invoices(status: String?, companyId: String? = nil) async throws -> [Invoice] {
+        try await send("GET", "/invoices", query: ["status": status, "company_id": companyId],
+                       as: InvoicesEnvelope.self).invoices
     }
 
     func invoice(id: String) async throws -> Invoice {

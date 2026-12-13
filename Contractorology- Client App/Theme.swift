@@ -1,5 +1,6 @@
 import SwiftUI
 import UIKit
+import SafariServices
 
 // MARK: - Brand colors
 
@@ -63,6 +64,8 @@ enum Contact {
     static let deleteEmail = "brandon@contractorology.co"
     static let deleteMailURL = URL(string: "mailto:brandon@contractorology.co?subject=Delete%20my%20Contractorology%20account")!
     static let privacyURL = URL(string: "https://contractorology.co/privacy")!
+    /// The portal's Request access form (it has a browser-only human check).
+    static let requestAccessURL = URL(string: "https://portal.contractorology.co/#/request")!
 
     static func phoneURL(_ phone: String?) -> URL? {
         guard let phone else { return nil }
@@ -352,6 +355,19 @@ struct ActivityView: UIViewControllerRepresentable {
     }
 
     func updateUIViewController(_ controller: UIActivityViewController, context: Context) {}
+}
+
+/// An in-app Safari page (SFSafariViewController).
+struct SafariView: UIViewControllerRepresentable {
+    let url: URL
+
+    func makeUIViewController(context: Context) -> SFSafariViewController {
+        let controller = SFSafariViewController(url: url)
+        controller.preferredControlTintColor = UIColor(Brand.navy)
+        return controller
+    }
+
+    func updateUIViewController(_ controller: SFSafariViewController, context: Context) {}
 }
 
 extension View {

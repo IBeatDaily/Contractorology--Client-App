@@ -35,31 +35,55 @@ extension View {
 struct CustomerTabView: View {
     let user: User
 
+    private enum Tab: Hashable { case deliveries, newDelivery, team, account }
+
+    @State private var tab: Tab = .deliveries
+    @State private var deliveriesPath = NavigationPath()
+
+    init(user: User) {
+        self.user = user
+        #if DEBUG
+        // Screenshot mode opens straight to the requested screen.
+        if DemoMode.isOn {
+            switch DemoMode.screen {
+            case "newDelivery", "newDeliveryEstimate": _tab = State(initialValue: .newDelivery)
+            case "team": _tab = State(initialValue: .team)
+            case "tracking": _deliveriesPath = State(initialValue: NavigationPath([DeliveryRoute(id: "d1")]))
+            default: break
+            }
+        }
+        #endif
+    }
+
     var body: some View {
-        TabView {
-            NavigationStack {
+        TabView(selection: $tab) {
+            NavigationStack(path: $deliveriesPath) {
                 DeliveriesListView(isAdmin: false)
                     .appDestinations(isAdmin: false)
             }
             .tabItem { Label("Deliveries", systemImage: "shippingbox") }
+            .tag(Tab.deliveries)
 
             NavigationStack {
                 NewDeliveryTab()
                     .appDestinations(isAdmin: false)
             }
             .tabItem { Label("New Delivery", systemImage: "plus.circle") }
+            .tag(Tab.newDelivery)
 
             if user.roleKind == .customerAdmin {
                 NavigationStack {
                     TeamView()
                 }
                 .tabItem { Label("Team", systemImage: "person.3") }
+                .tag(Tab.team)
             }
 
             NavigationStack {
                 AccountView()
             }
             .tabItem { Label("Account", systemImage: "person.crop.circle") }
+            .tag(Tab.account)
         }
     }
 }
@@ -67,6 +91,9 @@ struct CustomerTabView: View {
 // MARK: - Admin tabs
 
 struct AdminTabView: View {
+    @Environment(AppSession.self) private var session
+    @Environment(\.scenePhase) private var scenePhase
+
     @State private var newCount = 0
 
     var body: some View {
@@ -83,6 +110,7 @@ struct AdminTabView: View {
                     .appDestinations(isAdmin: true)
             }
             .tabItem { Label("Customers", systemImage: "building.2") }
+            .badge(session.inviteRequests.requests.count)
 
             NavigationStack {
                 InvoicesView()
@@ -95,5 +123,17 @@ struct AdminTabView: View {
             }
             .tabItem { Label("More", systemImage: "ellipsis.circle") }
         }
+        // Keep the cached client list and invite requests fresh: on launch and whenever the app
+        // comes back to the foreground.
+        .task { await refreshShared() }
+        .onChange(of: scenePhase) { _, phase in
+            if phase == .active { Task { await refreshShared() } }
+        }
+    }
+
+    private func refreshShared() async {
+        async let requests: Void = session.inviteRequests.refresh()
+        await session.clients.refresh()
+        await requests
     }
 }
