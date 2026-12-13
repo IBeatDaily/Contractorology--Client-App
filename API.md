@@ -1,0 +1,522 @@
+# Contractorology Portal API
+
+Base URL: `https://portal.contractorology.co/api`
+
+All requests and responses are JSON unless noted. Errors return a non 2xx status with `{ "error": "message" }` that is safe to show the user.
+
+## Auth
+
+The iPhone app logs in with `"client": "app"` and gets a long lived token (365 days). Send it on every request:
+
+```
+Authorization: Bearer <token>
+```
+
+`401` means the token is expired or revoked: send the user back to the login screen.
+
+### POST /auth/login
+```json
+{ "email": "brandon@contractorology.co", "password": "...", "client": "app" }
+```
+Response `200`:
+```json
+{ "token": "abc...", "user": { "id": "...", "name": "Brandon Koch", "email": "...", "phone": null,
+  "role": "admin", "company_id": null, "company_name": null } }
+```
+Roles: `admin` (Brandon, the driver), `customer_admin` (a customer's account owner), `customer` (customer staff). The driver app should only allow `admin`.
+
+### POST /auth/logout
+Ends the session for the current token.
+
+### GET /me
+Returns `{ "user": {...} }`. Use on launch to check the saved token.
+
+### PATCH /me
+`{ "name": "Joe Smith", "phone": "503..." }` (either one). `name` can't be empty. Returns `{ "user": {...} }`.
+
+### POST /me/password
+`{ "current_password": "...", "new_password": "..." }`. `400` if the current password is wrong. Logs out every other device but keeps this one. Returns `{ "ok": true }`.
+
+### DELETE /me
+Deletes the logged in person's account (the in app Delete account button). Their name, email, phone and password are wiped, every device is logged out, and their push tokens and reset links are removed. Deliveries, photos and invoices they made stay, because they're the company's business records, and show "Deleted user" as who made them. The email can be used to sign up again later with a new invite. It can't be undone: the admin can't restore a deleted account.
+
+Returns `{ "ok": true, "deleted": true }`. After that, clear the saved token and go to the login screen (the old token already gets `401`). The admin account gets `400` (it can't be deleted from the app).
+
+## Invites and signup
+
+New customers join only with an invite code. An invite link looks like `https://portal.contractorology.co/#/signup?code=PQQJC8VY`; the app should accept either the whole link or just the 8 character code.
+
+### GET /invites/{code}  (no login)
+Checks a code before showing the signup form.
+```json
+{ "code": "PQQJC8VY", "type": "new_company", "company_name": null, "role": "customer_admin" }
+```
+- `type: "new_company"`: an invite from Brandon. The person makes a new customer account and becomes its owner (`customer_admin`). Ask for company name, phone and address.
+- `type: "join_company"`: an invite from a customer's account owner. The person joins `company_name` with the given `role` (`customer` or `customer_admin`). Don't ask for company details.
+
+`404` if the code is wrong, expired or already used.
+
+### POST /auth/signup  (no login)
+```json
+{ "invite_code": "PQQJC8VY", "name": "Joe Smith", "email": "joe@example.com", "phone": "503...",
+  "password": "...", "client": "app",
+  "company_name": "Smith Plumbing", "company_phone": "503...", "company_address": "..." }
+```
+The `company_*` fields are only used (and `company_name` is required) for `new_company` invites. Passwords must be at least 8 characters. `409` if an account with that email already exists. Each code works once.
+
+Returns `201` with the same body as `/auth/login` (`token` and `user`), so the person is logged in right away.
+
+## Company (customer side)
+
+For roles `customer` and `customer_admin`. Calls marked "owner" are `customer_admin` only (others get `403`).
+
+### GET /company
+```json
+{ "company": { "id", "name", "phone", "address", "billing", "billing_email", "billing_attn", "terms_days", "created_at" },
+  "users": [ { "id", "name", "email", "phone", "role", "active", "created_at", "last_login_at" } ] }
+```
+`users` is only filled in for the owner; staff get an empty list. `active` is `1` or `0` (removed or deleted).
+
+### PATCH /company  (owner)
+Any of `name`, `phone`, `address`. Returns `{ "company": {...} }`.
+
+### GET /company/invites  (owner)
+Open invites only: `{ "invites": [ { "code", "role", "note", "created_at", "expires_at", "used_at", "link" } ] }`
+
+### POST /company/invites  (owner)
+`{ "role": "customer", "note": "Kate in AP" }` (role `customer` or `customer_admin`, default `customer`). Good for 14 days. Returns `201 { "code", "link" }`.
+
+### DELETE /company/invites/{code}  (owner)
+Cancels an unused invite. Returns `{ "ok": true }`.
+
+### DELETE /company/users/{id}  (owner)
+Removes a person from the company and logs them out (not yourself; use DELETE /me for that). Returns `{ "ok": true }`.
+
+### POST /company/users/{id}/reset-link  (owner)
+See Passwords and people below.
+
+## Deliveries
+
+### Delivery object
+```json
+{
+  "id": "uuid", "number": 1001, "status": "new", "status_label": "New",
+  "company_id": "uuid", "company_name": "Winsupply Portland OR Co.",
+  "created_by": "uuid", "created_by_name": "Mark Wager",
+  "po_number": "PO 5521",
+  "pickup_name": "...", "pickup_address": "...", "pickup_contact": "...", "pickup_phone": "...",
+  "dropoff_name": "Smith Job", "dropoff_address": "123 Main St, Gresham OR",
+  "dropoff_contact": "Joe", "dropoff_phone": "503...",
+  "requested_date": "2026-12-14", "requested_window": "before 10am",
+  "items": "20 sticks 2in PVC", "notes": "Gate code 1234",
+  "signature_required": true, "has_signature": false, "signature_url": null,
+  "received_by": null, "signed_at": null, "driver_notes": null,
+  "photo_count": 0,
+  "load_type": "pipe_rack", "load_type_label": "Pipe rack",
+  "miles": 12.4, "miles_source": "route",
+  "pickup_lat": 45.488, "pickup_lng": -122.556, "dropoff_lat": 45.49, "dropoff_lng": -122.55,
+  "rush": false, "after_hours": false, "extra_stops": 0,
+  "show_price": true, "price_estimate": 140, "final_price": null,
+  "company_billing": "per_delivery",
+  "invoice": { "id": "uuid", "number": 1005, "status": "draft", "total": 300, "needs_price": false,
+               "pdf_url": "/api/invoices/uuid/pdf" },
+  "share_url": "https://portal.contractorology.co/#/t/abc123...", "source": "portal",
+  "accepted_at": null, "picked_up_at": null, "delivered_at": null, "cancelled_at": null,
+  "created_at": "2026-12-11T14:10:00.000Z", "updated_at": "2026-12-11T14:10:00.000Z"
+}
+```
+`share_url` is the public tracking and proof of delivery link, or null until someone makes one (see Share links). `source` is `portal`, `app` or `website` (booked on contractorology.co).
+
+All timestamps are ISO 8601 UTC. `requested_date` is a plain `YYYY-MM-DD` date with no time zone. Any text field can be null.
+
+Statuses, in order: `new` → `accepted` → `picked_up` → `delivered`. Also `cancelled`.
+
+### GET /deliveries
+Query params (all optional):
+- `status`: `active` (new, accepted, picked_up), `new`, `accepted`, `picked_up`, `delivered`, `cancelled`, or `all` (default)
+- `q`: search text (number, PO, job site, address, items, receiver)
+- `company_id`: filter to one customer
+- `updated_since`: ISO timestamp, returns only deliveries changed after it
+- `limit`: default 100, max 500
+
+Returns `{ "deliveries": [Delivery, ...] }` newest first.
+
+### GET /deliveries/{id}
+```json
+{
+  "delivery": { ... },
+  "photos": [ { "id": "uuid", "kind": "delivery", "caption": null, "lat": 45.5, "lng": -122.6,
+                "taken_at": "...", "created_at": "...", "content_type": "image/jpeg",
+                "url": "/api/photos/uuid" } ],
+  "events": [ { "id": 1, "type": "created", "message": "Delivery #1001 created by Mark Wager",
+                "user_name": "Mark Wager", "lat": null, "lng": null, "created_at": "..." } ]
+}
+```
+Photo and signature `url` values are paths on the same host and need the same `Authorization` header to load (so use an authenticated image loader, not a plain AsyncImage URL).
+
+`load_type` is `bed`, `pipe_rack`, or `trailer`. `miles` is one way driving miles from pickup to drop off. `price_estimate` is calculated by the server from the rate sheet whenever miles, load type, or options change. `final_price` is set by the admin. For day rate customers (`company_billing: "day_rate"`), customers don't receive the price fields at all, but the admin does.
+
+### GET /rates
+No login needed. Returns `{ "rates": { zones, long_distance, load_types, addons, notes, rate_sheet_url } }` (the same numbers as the rate sheet on contractorology.co).
+
+### POST /deliveries
+Admin must include `company_id`. Body is any of the delivery text fields plus `signature_required` (bool), `load_type`, `miles`, `miles_source` (`route` or `manual`), `pickup_lat`, `pickup_lng`, `dropoff_lat`, `dropoff_lng`, `rush` (bool), `after_hours` (bool), `extra_stops` (number). `dropoff_address` is required. Returns `201 { "delivery": {...} }`.
+
+### PATCH /deliveries/{id}
+Any subset of the fields above, plus (admin only) `driver_notes` and `final_price`. Returns `{ "delivery": {...} }`.
+
+### POST /deliveries/{id}/status
+```json
+{ "status": "picked_up", "note": "optional", "lat": 45.52, "lng": -122.68,
+  "received_by": "optional, used with delivered", "force": false,
+  "at": "2026-12-12T17:05:00Z" }
+```
+Returns `{ "delivery": {...} }`.
+
+`at` (admin, optional) is when it really happened. Send it when the action was queued while the phone had no signal, so the timeline shows the real time. It's accepted if it's within the last 7 days and not in the future; otherwise the server uses its own time.
+
+Sending the status the delivery already has is safe: nothing changes, no duplicate history line, and the response includes `"unchanged": true`. So a queued action can be retried as many times as needed.
+
+If the delivery has `signature_required: true` and no signature yet, marking `delivered` returns `409`. To deliver anyway, resend with `"force": true` and a `note` explaining why (for example "Not signed: nobody on site, left at gate per Mark").
+
+When a delivery for a **per delivery** customer is marked `delivered`, the server creates its invoice right away, so the response's `delivery.invoice` is already filled in. Day rate customers (Winsupply) get no per delivery invoice: those days go on the weekly invoice. `invoice` is only sent to the admin; customers always get `null`.
+
+### POST /deliveries/{id}/photos  (multipart/form-data)
+Fields:
+- `file`: one or more JPEG images (repeat the field for several). Max 15 MB each. Resize to about 2000 px on the long side, JPEG quality 0.8.
+- `kind`: `pickup`, `delivery`, or `other` (default `delivery`)
+- `caption`: optional
+- `lat`, `lng`: optional
+- `taken_at`: optional ISO timestamp
+- `client_id`: optional but the driver app should always send it: a UUID the app makes when the photo is taken. If the upload is retried with the same `client_id`, the server doesn't save it twice and returns `200 { "photos": [...], "duplicate": true }`.
+
+Returns `201 { "photos": [ { "id", "kind", "caption", "url" } ] }`.
+
+### DELETE /photos/{id}
+Removes a photo.
+
+### POST /deliveries/{id}/signature  (multipart/form-data)
+Fields:
+- `file`: JPEG of the signature on a white background (quality 0.9). JPEG goes into the invoice PDF as is; PNG with transparency still works but costs the server more.
+- `signer_name`: printed name, required
+- `lat`, `lng`: optional
+- `signed_at`: optional ISO timestamp of when they signed (send it always; it's what makes a retry safe). Same 7 day rule as `at` above. If the delivery already has a signature with the same `signed_at` and `signer_name`, the server keeps it and returns `"unchanged": true`.
+
+Sets `received_by` and `signed_at`, replaces any earlier signature. Returns `201 { "delivery": {...} }`.
+
+### GET /photos/{id}  and  GET /deliveries/{id}/signature
+Return the image bytes (needs the Authorization header).
+
+## Live tracking
+
+Customers can see Brandon on a map for a delivery only while that delivery's `tracking` is true. The delivery object has `"tracking": true|false`.
+
+- Tracking turns **on** when Brandon taps Start driving (POST `/deliveries/{id}/tracking` with `{"on": true}`), and automatically when the status becomes `picked_up`.
+- Tracking turns **off** automatically when the status becomes `delivered`, `cancelled`, or `new`, or with `{"on": false}`.
+- Accepting a delivery does NOT start tracking by itself (so accepting tonight for tomorrow doesn't show where Brandon lives).
+
+### POST /deliveries/{id}/tracking  (admin)
+`{ "on": true }` or `{ "on": false }`. Only allowed when status is `accepted` or `picked_up`. Returns `{ "delivery": {...} }`.
+
+### POST /location  (admin)
+Send the phone's current location while any delivery is being tracked.
+```json
+{ "lat": 45.52, "lng": -122.45, "heading": 90, "speed": 12.5, "accuracy": 8, "recorded_at": "2026-12-11T18:00:00Z" }
+```
+`heading` in degrees, `speed` in meters per second, `accuracy` in meters (all optional). Returns `{ "ok": true, "tracking_deliveries": 1 }`. When `tracking_deliveries` is `0`, stop sending locations and end the background location session.
+
+### GET /deliveries/{id}/tracking
+What the customer's map uses:
+```json
+{ "status": "picked_up", "active": true, "phase": "to_dropoff",
+  "pickup": { "lat": 45.48, "lng": -122.55, "address": "...", "name": "..." },
+  "dropoff": { "lat": 45.49, "lng": -122.55, "address": "...", "name": "..." },
+  "driver": { "lat": 45.52, "lng": -122.45, "heading": 90, "speed": 12.5,
+              "recorded_at": "...", "age_seconds": 14 } }
+```
+`phase` is `to_pickup` (accepted) or `to_dropoff` (picked up). `driver` is null when tracking is off or the last location is older than 15 minutes.
+
+## Live work day (admin starts it, customers see it)
+
+Brandon picks who each work day is for. If it's a customer with portal users, everyone in that company can see the truck on a map (GET `/company/live-driver`) until he switches customers or ends the day. Picking Contractorology (`company_id: null`) shares with nobody. Each part of the day is one mileage trip (see Mileage log), so a day with a Switch has two trips. Per delivery tracking links work exactly as before.
+
+Sharing stops on its own at 7:00 PM Pacific (`share_until`), or 3 hours after starting if the day started later than that. The trip stays open for mileage until End day.
+
+### GET /admin/live-day
+`{ "live_day": LiveDay, "options": [ { "id": null, "name": "Contractorology (just me)" }, { "id": "uuid", "name": "Winsupply Portland" } ] }`. `options` lists Contractorology first, then every non archived customer with at least one active portal user.
+
+LiveDay is `{ "active": false }` or:
+```json
+{ "active": true, "company_id": "uuid or null", "company_name": "Winsupply Portland",
+  "trip_id": "uuid", "started_at": "...", "share_until": "2026-12-16T03:00:00.000Z", "sharing": true }
+```
+
+### POST /admin/live-day/start
+`{ "company_id": "uuid or null", "odometer": 365010, "client_id": "uuid from the app", "at": "ISO time (optional)" }` → `201 { "live_day": LiveDay }`. Opens the first trip. Sending the same `client_id` again returns the running day (safe retry). Starting while a day is already running with a different `client_id` is `409`.
+
+### POST /admin/live-day/switch
+`{ "company_id": "uuid or null", "odometer": 365080, "client_id": "uuid for the new trip", "at": "..." }` → `{ "live_day": LiveDay, "ended_trip": Trip }`. Closes the open trip at that odometer reading and opens the next one. Show the Confirm miles sheet for `ended_trip`. A retry with the same `client_id` returns `"ended_trip": null`.
+
+### POST /admin/live-day/end
+`{ "odometer": 365161.5, "at": "..." }` → `{ "live_day": { "active": false }, "ended_trip": Trip }`. Closes the last trip and stops sharing. If no day is running it returns `"ended_trip": null` (safe retry). An odometer lower than the trip's starting reading is `400`.
+
+`at` on start, switch and end follows the 7 day rule above, so actions queued offline keep their real time.
+
+### POST /admin/live-day/extend
+`{ "minutes": 60 }` (15 to 180) → `{ "live_day": LiveDay }`. Pushes `share_until` later, for the "Keep going for an hour" button on the 6:30 PM reminder.
+
+### Location while a day is running
+Keep sending POST `/location` as usual. Its response now has `"live_day": true|false`. Keep sending while `tracking_deliveries` is above 0 or `live_day` is true, and stop at the 7:00 PM cutoff (or the extended time) if no delivery is being tracked.
+
+Moving or stopped: a location with `speed` over 2 m/s, or more than 75 meters from where the truck was last still, counts as moving. After 3 minutes without moving the status is `stopped`, so red lights and traffic still show as on the road.
+
+### Confirming a trip's miles
+PATCH `/mileage/{id}` with `{ "miles": 139, "gps_miles": 139.2, "confirmed": true }`. With `confirmed: true`, the `miles` you send are kept even when both odometer readings are on the trip, so Brandon can pick the GPS number. Trips have `confirmed_at` (null until confirmed). Trips added by hand or with POST `/mileage` are confirmed right away.
+
+### GET /company/live-driver  (any customer login)
+`{ "active": false }` unless a day is running for **this user's company** and it's before `share_until`. When active:
+```json
+{ "active": true, "driver_name": "Brandon", "status": "on_the_road",
+  "lat": 45.52, "lng": -122.45, "heading": 90, "recorded_at": "...", "age_seconds": 14 }
+```
+`status` is `on_the_road`, `stopped`, or `no_signal` (no location in the last 15 minutes, or none since the day started; then `lat` and `lng` are null). It never includes the route, the next stop, odometer readings or other customers. Ask every 20 seconds while the screen is open.
+
+## Customers (the shared client list)
+
+The companies table is the one client list for the portal and every app. Customer pickers in the invoice app, the driver app and the client app all read it, and a client added from any of them shows up in the others.
+
+### GET /admin/companies
+Query params (all optional): `q` (search name, phone, billing email, contact and address), `include_archived=1`, `updated_since` (ISO timestamp; returns only clients changed since then, archived ones included, so apps learn about archiving).
+```
+{ "companies": [ { "id", "name", "phone", "address", "billing", "billing_email", "billing_attn", "terms_days",
+                   "archived": false, "created_at", "updated_at", "user_count", "delivery_count", "active_count",
+                   "last_delivery_at", "last_invoice_date" } ],
+  "server_time": "..." }
+```
+Archived clients are left out unless `include_archived=1` or `updated_since` is sent. Save `server_time` as the next `updated_since`. `user_count` above 0 means the client has portal logins.
+
+### GET /admin/companies/{id}
+`{ "company": {...} }`, archived or not.
+
+### POST /admin/companies
+Adds a client with no portal login (single delivery customers, or anyone you bill). You can still send them an invite later.
+`{ "name": "United Rentals Portland", "address": "10011 SE Division St, Portland, OR 97266", "phone": "...", "billing_email": "jessica@ur.com", "billing_attn": "Jessica", "billing": "per_delivery", "terms_days": 10 }` → `201 { "company": {...} }`
+
+Duplicate check: if an active client already has the same name (ignoring case, punctuation and words like Inc, LLC, Co), the same 10 digit phone, or the same billing email, the server answers `409 { "error": "Looks like Winsupply Portland OR Co. is already in your clients", "duplicate": true, "matches": [ {...} ] }` and saves nothing. Show the match and offer **Use this client** (pick the match) or **Add anyway** (send the same body again with `"allow_duplicate": true`).
+
+### PATCH /admin/companies/{id}
+Any of `name`, `address`, `phone`, `billing` (`day_rate` or `per_delivery`), `billing_email`, `billing_attn`, `terms_days` (invoice due date = invoice date + terms_days), `archived` (true hides the client from pickers; nothing is deleted; false restores). Returns `{ "company": {...} }`.
+
+### How invoices link to clients
+- POST `/invoices` with `company_id` fills Bill To from the client (any bill_to fields you send win).
+- POST `/invoices` with only `bill_to_name` links to the client whose name matches exactly (ignoring case), keeping the typed Bill To.
+- PATCH `/invoices/{id}` accepts `company_id` (or `null` to unlink). Bill To fields you don't send are filled from the client.
+- Website bookings reuse a client with the same email or phone (if it has no portal logins) and bring an archived one back.
+
+### POST /admin/invites
+New customer: `{ "note": "Mark at Winsupply" }` → `201 { "code": "PQQJC8VY", "link": "https://portal.contractorology.co/#/signup?code=PQQJC8VY" }`. They create a brand new company when they sign up.
+
+Existing client (the **Invite to the portal** button on a client): send `{ "company_id": "<client id>", "note": "<client name>" }`. The person joins that client when they sign up, so no second company is made, and all of that client's deliveries and invoices are already there for them. The invite's `type` is `join_company`. If the client has no logins yet, the person becomes the owner (`customer_admin`, gets the Team page); otherwise a regular member. Send `"role": "customer"` or `"customer_admin"` to choose. `400` if the client doesn't exist. Inviting an archived client brings it back.
+
+### GET /admin/invites
+`{ "invites": [ { "code", "role", "note", "company_name", "created_at", "expires_at", "used_at", "used_by_name", "link" } ] }`
+
+## Push notifications
+
+### POST /devices
+Register the APNs device token after the user allows notifications and after every launch (tokens can change).
+```json
+{ "token": "hex string from didRegisterForRemoteNotificationsWithDeviceToken", "environment": "sandbox" }
+```
+Use `sandbox` for builds run from Xcode (Debug), `production` for TestFlight and App Store builds.
+
+### DELETE /devices/{token}
+Call on logout.
+
+### POST /admin/test-notification
+Sends a test push and email. The response shows Apple's reply for each registered device.
+
+### Push payload the app receives
+```json
+{ "aps": { "alert": { "title": "New delivery #1002 from Winsupply Portland OR Co.",
+                      "body": "Smith Job on 2026-12-14 (signature required)" },
+           "sound": "default", "thread-id": "deliveries" },
+  "delivery_id": "uuid" }
+```
+Tapping the notification should open that delivery.
+
+## Invoices (admin only)
+
+The portal is the **only** place invoice numbers come from. Apps never pick a number themselves: they create the invoice here and use the number the server returns. The database refuses to save two invoices with the same number, and numbering is done inside the save, so two apps saving at the same moment still get different numbers. New numbers are one past the highest invoice ever saved, and never below the `invoice_next_number` setting (1005 to start, because 1004 was the last invoice made before the portal).
+
+Invoices are never deleted. Use `"status": "void"` instead, so a number is never reused.
+
+### Invoice object
+```json
+{
+  "id": "uuid", "number": 1005,
+  "kind": "delivery",                 // delivery, weekly or manual
+  "status": "draft",                  // draft, sent, paid or void
+  "company_id": "uuid or null", "delivery_id": "uuid or null", "client_ref": "your id or null",
+  "bill_to_name": "United Rentals Portland", "bill_to_attn": "Jessica",
+  "bill_to_address": "10011 SE Division St, Portland, OR 97266", "bill_to_email": "jessica@ur.com",
+  "invoice_date": "2026-12-11", "period_start": "2026-12-11", "period_end": "2026-12-11", "due_date": "2026-12-21",
+  "extra_col_label": null,            // "Over 300" on weekly invoices; that column only shows when set
+  "lines": [ { "date": "2026-12-11", "description": "Delivery #1001 (PO 5521): United Rentals SE 101st to Smith Job\nZone 2, Trailer",
+               "miles": 22.4, "extra": null, "amount": 260 },
+             { "date": null, "description": "Rush (pickup within 1 hour)", "miles": null, "extra": null, "amount": 40 } ],
+  "subtotal": 300, "credits": 0, "total": 300,
+  "summary": null,                    // optional lines under the total; null = automatic
+  "footer": "Prices follow the Contractorology delivery rate sheet...",
+  "notes": null,
+  "needs_price": false,               // true when the delivery had no miles and no price: total is 0
+  "sent_at": null, "sent_to": null, "paid_at": null, "paid_amount": null, "voided_at": null,
+  "source": "portal",                 // portal, invoice_app or import
+  "pdf_url": "/api/invoices/uuid/pdf", "filename": "Invoice-1005.pdf",
+  "created_at": "...", "updated_at": "..."
+}
+```
+Dates are plain `YYYY-MM-DD`. Totals are worked out by the server from the lines (negative amounts are credits/discounts). `extra` is a short text column, for example `"+0"` or `"+25"` miles over 300.
+
+### GET /invoices
+Query params (all optional): `status` (`draft`, `sent`, `paid`, `void`, or `open` = draft and sent), `company_id`, `updated_since` (ISO timestamp), `limit` (default 200, max 1000).
+
+Returns `{ "invoices": [Invoice...], "next_number": 1006, "server_time": "2026-12-12T03:30:00.000Z" }`, highest number first, each with its `lines`. For syncing, save `server_time` and send it as `updated_since` next time.
+
+### GET /invoices/{id}
+`{ "invoice": Invoice }`
+
+### GET /invoices/{id}/pdf
+The invoice as a PDF (`application/pdf`), in the same layout as the invoice app's invoice 1004. Delivery invoices add a Delivery details section and a second page with the signature and up to 4 photos. Needs the Authorization header. Add `?download=1` to get it as a download, or `?pod=0` to leave out the delivery details and proof of delivery page.
+
+### POST /deliveries/{id}/invoice
+Creates the invoice for a delivered job, or returns the one it already has (calling it twice never makes two). Body `{}`, or `{ "rebuild": true }` to redo a **draft** invoice's lines from the delivery's current price. Returns `{ "invoice": Invoice, "created": true|false }`. `409` if the delivery isn't delivered yet, or if `rebuild` is asked for an invoice that was already sent.
+
+Setting `final_price` on a delivery (PATCH /deliveries/{id}) automatically redoes its invoice while the invoice is still a draft. This is how to fix an invoice with `needs_price: true`.
+
+### POST /invoices
+Creates an invoice and gives it the next number.
+```json
+{
+  "client_ref": "the invoice app's own UUID for this invoice",
+  "company_id": "uuid (optional: fills in bill_to from the customer)",
+  "bill_to_name": "Winsupply Portland OR Co.", "bill_to_attn": "Mark Wager, President/Owner",
+  "bill_to_address": "3615 NW Saint Helens Rd.\nPortland, OR 97210", "bill_to_email": "...",
+  "kind": "weekly",
+  "invoice_date": "2026-12-18", "period_start": "2026-12-14", "period_end": "2026-12-18", "due_date": "2026-12-21",
+  "lines": [ { "date": "2026-12-14", "description": "Service day", "miles": 176, "extra": "+0", "amount": 450 },
+             { "description": "Discount applied to first time setup fee", "amount": -500 } ],
+  "status": "draft",
+  "source": "invoice_app"
+}
+```
+- `lines` is required (at least one). Either `company_id` or `bill_to_name` is required.
+- `client_ref` makes retries safe: sending the same `client_ref` again returns the invoice already made (`200` with `"existing": true`) instead of a second one. Always send it from the apps.
+- Weekly invoices get the "Over 300" column and the service agreement footer automatically unless you send `extra_col_label` / `footer`.
+- `due_date` defaults to invoice date + the customer's `terms_days` (10 if no customer).
+- **Importing old invoices only:** send `"number": 1003` to save an invoice under a number it already had. `409` if that number is already used (it was imported before). Never send `number` for new invoices.
+
+Returns `201 { "invoice": Invoice }`.
+
+### PATCH /invoices/{id}
+Any of the fields above. `lines`, if sent, replaces all lines and the totals are recalculated. The number can't be changed.
+
+Status changes:
+- `{ "status": "sent", "sent_to": "jessica@ur.com" }` sets `sent_at` (now, or send your own `sent_at`).
+- `{ "status": "paid", "paid_at": "2026-12-20T18:00:00Z", "paid_amount": 300 }` (both optional; `paid_at` defaults to now).
+- `{ "status": "void" }`. `{ "status": "draft" }` clears sent and paid.
+
+Returns `{ "invoice": Invoice }`.
+
+### GET /admin/invoice-settings, PATCH /admin/invoice-settings
+`{ "settings": { "invoice_next_number": 1005, "highest_number": 1004, "next_number": 1005, "business": { "name", "tagline", "owner", "address", "phone", "email" }, "delivery_footer": "...", "weekly_footer": "... {days} ..." } }`
+
+PATCH any of `invoice_next_number`, `business` (any of its keys), `delivery_footer`, `weekly_footer`. `{days}` in the weekly footer becomes the number of service days on the invoice.
+
+## Share links (public tracking and proof of delivery)
+
+A share link lets anyone follow one delivery without a login: live map while it's on the way, then the photos, signature and times once it's delivered. Prices, notes, phone numbers and driver notes are never shown. Links stop working 30 days after the delivery is delivered or cancelled.
+
+Website bookings get a link automatically. For anything else, make one when it's needed.
+
+### POST /deliveries/{id}/share
+Any logged in user who can see the delivery. Body `{}`. Returns `{ "url": "https://portal.contractorology.co/#/t/<token>", "token": "..." }`. Calling it again returns the same link. Admin can send `{ "reset": true }` to make a new link; the old one stops working.
+
+### GET /share/{token}  (no login)
+What the public page shows: `number`, `company_name`, `status`, `status_label`, `po_number`, `requested_date`, `requested_window`, `load_type_label`, `items`, `pickup` and `dropoff` (`name`, `address`, `lat`, `lng`, `at`), `tracking` (`active`, `phase`, `driver`), `delivered_at`, `received_by`, `signed_at`, `signature_url`, `photos` (with public `url`s) and `events`.
+
+## Website bookings
+
+### POST /public/bookings  (no login, called by the contractorology.co booking form)
+Allowed from contractorology.co and www.contractorology.co. Fields: `company`, `name`, `phone`, `email`, `pickup`, `dropoff`, `pickup_lat`, `pickup_lng`, `dropoff_lat`, `dropoff_lng`, `load_type`, `miles`, `miles_source`, `date`, `ready_at` (like `13:30`), `rush`, `after_hours`, `extra_stop`, `description`. Limited to 6 per hour from one connection.
+
+Creates a `new` delivery with `source: "website"` for a per delivery customer. A repeat customer with no portal login is matched by email, then phone; otherwise a new customer is made (payment due in 3 days, like the website says). Brandon gets the usual new delivery push and email. Returns `201 { "ok": true, "number": 1012, "track_url": "...", "estimate": 180 }`.
+
+## Mileage log (admin only)
+
+One entry per workday (or per trip, if that's easier). Miles come from the odometer readings when both are given, otherwise from GPS miles, otherwise from `miles`.
+
+### Trip object
+```json
+{ "id": "uuid", "client_id": "uuid from the app", "date": "2026-12-12",
+  "started_at": "2026-12-12T13:02:00Z", "ended_at": "2026-12-12T23:40:00Z",
+  "start_odometer": 365010, "end_odometer": 365161.5, "gps_miles": 148.2, "miles": 151.5,
+  "purpose": "Winsupply deliveries", "company_id": null, "delivery_ids": ["uuid"],
+  "notes": null, "source": "app_gps", "confirmed_at": "2026-12-12T23:41:00Z" }
+```
+`source` is `app_gps` (driver app) or `manual`. `date` is the Pacific date; if it's left out, the server works it out from `started_at`.
+
+### GET /mileage?from=2026-01-01&to=2026-12-31
+Defaults to this year. Returns `{ from, to, total_miles, days, by_month: { "2026-12": 151.5 }, trips: [Trip] }`.
+
+### POST /mileage
+Create a trip. If `client_id` matches a trip already saved, that trip is updated instead, so the app can send the same day again (for example at Start day and again at End day, or after a retry). Returns the trip (`201` when new).
+
+### PATCH /mileage/{id} and DELETE /mileage/{id}
+Edit or remove a trip.
+
+### GET /mileage/export.csv?from=...&to=...
+A spreadsheet of the log with a total row.
+
+## Backups (admin only)
+
+The server saves a copy of the database to R2 every night (`backups/YYYY-MM-DD.json`) and keeps 90 days.
+
+- `GET /admin/backups`: list of saved backups, newest first, with row counts.
+- `POST /admin/backups`: save one now.
+- `GET /admin/backups/{date}`: download one.
+- `GET /admin/export`: download everything as of right now.
+
+## Passwords and people
+
+- `POST /auth/forgot` (no login) `{ "email" }`: always returns `{ ok, message }`; emails a one hour reset link if the account exists.
+- `GET /auth/reset/{token}` (no login): `{ name, email }` if the link is still good.
+- `POST /auth/reset` (no login) `{ token, password, client }`: sets the password, logs out every other device, and logs in (same response as `/auth/login`).
+- `POST /company/users/{id}/reset-link` (company owner) and `POST /admin/users/{id}/reset-link` (admin): `{ link, hours }`, a one time link good for 24 hours.
+- `GET /admin/companies/{id}/users` (admin): each user's `id, name, email, phone, role, active, created_at, last_login_at`. Passwords are never returned.
+- `DELETE /admin/users/{id}` and `POST /admin/users/{id}/restore` (admin): remove or restore someone's access. Accounts deleted by their owner (DELETE /me) show as "Deleted user" and can't be restored (`404`).
+
+
+
+## Human check and invite requests
+
+### GET /public/config  (no login)
+`{ "turnstile_site_key": "0x4AAA..." }` or `null` when the human check is off. Used by the website and the portal's public forms to show the Cloudflare Turnstile check.
+
+### Human check on public forms
+POST `/public/bookings` and POST `/public/invite-requests` take `"turnstile_token"` from the Turnstile widget. Once the TURNSTILE_SECRET secret is set, a missing or failed token gets `403` with a message to show. Before then, the check is skipped.
+
+### POST /public/invite-requests  (no login)
+`{ "name", "company", "email", "phone" (optional), "message" (optional), "source": "website" or "portal", "turnstile_token" }` → `201 { "ok": true }`. Always the same answer (so it can't be used to find out who has an account). Limited to 3 per hour from one connection. Brandon gets a push and an email.
+
+**Apps:** iOS apps can't show the Turnstile check natively, so the client app's **Request access** button just opens `https://portal.contractorology.co/#/request` in Safari (or SFSafariViewController).
+
+### GET /admin/invite-requests
+`?status=new` (default), `approved`, `dismissed` or `all`. `{ "requests": [ { "id", "name", "company", "email", "phone", "message", "source", "status", "company_id", "company_name", "invite_code", "has_login", "created_at", "handled_at" } ] }`. `has_login: true` means that email already has a portal login.
+
+### POST /admin/invite-requests/{id}/approve
+`{}` makes a new client from the request (name, phone, email, contact) and an invite for it. Or `{ "company_id": "..." }` adds them to an existing client. Same duplicate check as POST /admin/companies: `409 { duplicate: true, matches }`, then send `company_id` of a match or `"allow_duplicate": true`. Emails them the invite link (through Resend) unless `"send_email": false`.
+→ `{ "ok": true, "code", "link", "company": {...}, "role", "emailed": { "sent": true } or { "skipped"/"error" } }`. If `emailed.sent` isn't true, show the link so it can be texted.
+
+### POST /admin/invite-requests/{id}/dismiss
+`{ "ok": true }`. Nothing is sent to the person.

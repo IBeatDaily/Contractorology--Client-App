@@ -188,6 +188,11 @@ struct TrackingMapView: View {
 
     @Environment(AppSession.self) private var session
     @State private var info: TrackingInfo?
+    /// When `info` arrived, so "Updated … ago" can count up between checks.
+    @State private var fetchedAt = Date()
+    /// Where the truck is drawn; moves smoothly toward each new location.
+    @State private var truckCoordinate: CLLocationCoordinate2D?
+    @State private var glideTask: Task<Void, Never>?
     @State private var loadError: String?
     @State private var position: MapCameraPosition = .automatic
     @State private var framed = false
@@ -209,8 +214,8 @@ struct TrackingMapView: View {
                         Marker("Drop off", systemImage: "flag.checkered", coordinate: dropoff)
                             .tint(Brand.navy)
                     }
-                    if let driver = info?.driver {
-                        Annotation("Brandon", coordinate: CLLocationCoordinate2D(latitude: driver.lat, longitude: driver.lng)) {
+                    if info?.driver != nil, let truckCoordinate {
+                        Annotation("Brandon", coordinate: truckCoordinate) {
                             Image(systemName: "truck.box.fill")
                                 .font(.title3)
                                 .foregroundStyle(Brand.navy)
@@ -252,32 +257,36 @@ struct TrackingMapView: View {
                         .font(.subheadline.weight(.semibold))
                     Spacer()
                     if let age = driver.ageSeconds {
-                        Text(Self.ageText(age))
-                            .font(.caption)
-                            .foregroundStyle(Brand.secondaryText)
+                        // Counts up every second between checks.
+                        TimelineView(.periodic(from: .now, by: 1)) { context in
+                            Text(Fmt.updatedAgo(age + context.date.timeIntervalSince(fetchedAt)))
+                                .font(.caption)
+                                .foregroundStyle(Brand.secondaryText)
+                        }
                     }
                 }
             }
         }
-        .task(id: deliveryId) {
-            while !Task.isCancelled {
-                await load()
-                try? await Task.sleep(for: .seconds(15))
-            }
-        }
-    }
-
-    private static func ageText(_ seconds: Double) -> String {
-        if seconds < 60 { return "Updated just now" }
-        let minutes = Int(seconds / 60)
-        return "Updated \(minutes) min ago"
+        // Only while on screen and the app is in the foreground; refreshes at once on return.
+        .livePolling(every: .seconds(15), id: deliveryId) { await load() }
     }
 
     private func load() async {
         do {
             let result = try await session.api.tracking(id: deliveryId)
             info = result
+            fetchedAt = Date()
             loadError = nil
+            // Glide the truck from where it's drawn now to the new point instead of jumping.
+            glideTask?.cancel()
+            if let driver = result.driver {
+                let target = CLLocationCoordinate2D(latitude: driver.lat, longitude: driver.lng)
+                glideTask = Task {
+                    await TruckGlide.run(from: truckCoordinate, to: target) { truckCoordinate = $0 }
+                }
+            } else {
+                truckCoordinate = nil
+            }
             if !framed {
                 framed = true
                 position = .automatic

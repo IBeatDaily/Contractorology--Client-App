@@ -206,6 +206,30 @@ nonisolated struct TrackingInfo: Codable, Sendable {
     let driver: DriverLocation?
 }
 
+/// GET /company/live-driver: where Brandon's truck is during a work day shared with this company.
+/// `{ "active": false }` when no day is running for the company (or sharing has ended for the day).
+nonisolated struct LiveDriver: Codable, Sendable {
+    nonisolated enum Status: String, Sendable {
+        case onTheRoad = "on_the_road"
+        case stopped
+        case noSignal = "no_signal"
+    }
+
+    let active: Bool?
+    let driverName: String?
+    let status: String?
+    let lat: Double?
+    let lng: Double?
+    let heading: Double?
+    let recordedAt: String?
+    let ageSeconds: Double?
+
+    var isActive: Bool { active ?? false }
+
+    /// Anything unknown is treated as no signal, so a new server value never shows a wrong status.
+    var statusKind: Status { Status(rawValue: status ?? "") ?? .noSignal }
+}
+
 nonisolated struct ShareLinkResponse: Codable, Sendable {
     let url: String
     let token: String?
@@ -835,6 +859,10 @@ final class APIClient {
 
     func company() async throws -> CompanyResponse {
         try await send("GET", "/company")
+    }
+
+    func liveDriver() async throws -> LiveDriver {
+        try await send("GET", "/company/live-driver")
     }
 
     func updateCompany(_ body: JSONBody) async throws -> Company {

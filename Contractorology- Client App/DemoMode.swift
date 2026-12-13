@@ -3,7 +3,7 @@ import Foundation
 
 /// Debug-only screenshot mode. Launch with `-DemoMode YES -DemoScreen <screen>` to fill the app with
 /// made-up sample data (no server calls, no real accounts). Screens: login, deliveries, tracking,
-/// newDelivery, team, and `admin` (the admin side with sample clients and invite requests, for
+/// newDelivery, team, liveMap, and `admin` (the admin side with sample clients and invite requests, for
 /// trying out the client picker without touching real data). None of this is compiled into
 /// Release / App Store builds.
 enum DemoMode {
@@ -49,6 +49,8 @@ enum DemoMode {
             object = ["delivery": deliveries[0], "photos": [], "events": events]
         case ("GET", "/deliveries/d1/tracking"):
             object = tracking
+        case ("GET", "/company/live-driver"):
+            object = liveDriver
         case ("GET", "/company"):
             object = ["company": company, "users": users]
         case ("GET", "/company/invites"):
@@ -141,6 +143,12 @@ enum DemoMode {
         "dropoff": ["lat": 45.4987, "lng": -122.4302, "address": "1800 SE Main St, Gresham, OR 97030", "name": "Riverside Apartments job"],
         "driver": ["lat": 45.5122, "lng": -122.5470, "heading": 95, "speed": 18.2,
                    "recorded_at": "2026-12-12T17:04:40.000Z", "age_seconds": 12],
+    ]
+
+    private static let liveDriver: [String: Any] = [
+        "active": true, "driver_name": "Brandon", "status": "on_the_road",
+        "lat": 45.5122, "lng": -122.5470, "heading": 95,
+        "recorded_at": "2026-12-12T17:04:40.000Z", "age_seconds": 12,
     ]
 
     private static let users: [[String: Any]] = [

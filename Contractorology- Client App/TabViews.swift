@@ -35,7 +35,7 @@ extension View {
 struct CustomerTabView: View {
     let user: User
 
-    private enum Tab: Hashable { case deliveries, newDelivery, team, account }
+    private enum Tab: Hashable { case deliveries, newDelivery, liveMap, team, account }
 
     @State private var tab: Tab = .deliveries
     @State private var deliveriesPath = NavigationPath()
@@ -48,6 +48,7 @@ struct CustomerTabView: View {
             switch DemoMode.screen {
             case "newDelivery", "newDeliveryEstimate": _tab = State(initialValue: .newDelivery)
             case "team": _tab = State(initialValue: .team)
+            case "liveMap": _tab = State(initialValue: .liveMap)
             case "tracking": _deliveriesPath = State(initialValue: NavigationPath([DeliveryRoute(id: "d1")]))
             default: break
             }
@@ -70,6 +71,12 @@ struct CustomerTabView: View {
             }
             .tabItem { Label("New Delivery", systemImage: "plus.circle") }
             .tag(Tab.newDelivery)
+
+            NavigationStack {
+                LiveMapView()
+            }
+            .tabItem { Label("Live map", systemImage: "map") }
+            .tag(Tab.liveMap)
 
             if user.roleKind == .customerAdmin {
                 NavigationStack {

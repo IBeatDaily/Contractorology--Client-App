@@ -36,6 +36,8 @@ enum Brand {
     static let limeDark = Color(hex: 0x84AA1C)
     static let steel = Color(hex: 0x8B97A6)
     static let danger = Color(hex: 0xC0392B)
+    /// Brandon's truck marker on the Live map.
+    static let truckLime = Color(hex: 0x84CC16)
 
     /// Screen background: light gray in light mode, navy in dark mode.
     static let background = Color(light: 0xF3F5F8, dark: 0x0F1E36)
