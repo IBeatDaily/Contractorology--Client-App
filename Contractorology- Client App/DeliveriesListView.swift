@@ -91,6 +91,10 @@ struct DeliveriesListView: View {
             .onChange(of: scenePhase) { _, phase in
                 if phase == .active { Task { await load(quiet: true) } }
             }
+            // Coming back from a delivery (or another tab) after changing something: show it right away.
+            .onAppear {
+                if deliveries != nil { Task { await load(quiet: true) } }
+            }
             .refreshable { await load() }
             .errorAlert($errorMessage)
             .sheet(isPresented: $showNewDelivery, onDismiss: { Task { await load(quiet: true) } }) {
@@ -175,7 +179,14 @@ struct DeliveriesListView: View {
             )
             deliveries = result
             loadError = nil
-            if isAdmin { await refreshNewCount() }
+            if isAdmin {
+                // The unfiltered New list already is the count; only ask separately otherwise.
+                if filter == .new && search.nilIfBlank == nil && companyId == nil {
+                    newCount?.wrappedValue = result.count
+                } else {
+                    await refreshNewCount()
+                }
+            }
         } catch {
             guard let message = userMessage(for: error) else { return }
             if deliveries == nil {

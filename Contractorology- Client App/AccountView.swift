@@ -17,6 +17,7 @@ struct AccountView: View {
     @State private var showDeleteByEmail = false
     @State private var deleting = false
     @State private var confirmLogout = false
+    @State private var filled = false
     /// Require Face ID, on by default. See `AppLock`.
     @AppStorage(AppLock.settingKey) private var requireFaceID = true
 
@@ -140,7 +141,12 @@ struct AccountView: View {
         .brandListBackground()
         .navigationTitle("Account")
         .brandNavigationBar()
-        .onAppear(perform: fillFromUser)
+        .onAppear {
+            // Only the first time: switching tabs and back must not wipe an unsaved edit.
+            guard !filled else { return }
+            filled = true
+            fillFromUser()
+        }
         .errorAlert($errorMessage)
         .alert("Done", isPresented: Binding(get: { infoMessage != nil }, set: { if !$0 { infoMessage = nil } })) {
             Button("OK", role: .cancel) {}

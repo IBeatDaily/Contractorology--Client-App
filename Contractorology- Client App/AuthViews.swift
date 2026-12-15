@@ -144,6 +144,14 @@ struct LoginView: View {
             .scrollDismissesKeyboard(.interactively)
         }
         .preferredColorScheme(.dark)
+        .onChange(of: email) {
+            // A different account: its login code is a different question.
+            if needsCode {
+                needsCode = false
+                code = ""
+                usingBackupCode = false
+            }
+        }
         .errorAlert($errorMessage)
         .sheet(isPresented: $showForgot) {
             ForgotPasswordView(email: email)
@@ -309,7 +317,7 @@ struct InviteSignupView: View {
 
     @State private var companyName = ""
     @State private var companyPhone = ""
-    @State private var companyAddress = ""
+    @State private var companyAddress = AddressValue()
     @State private var name = ""
     @State private var phone = ""
     @State private var email = ""
@@ -376,8 +384,7 @@ struct InviteSignupView: View {
                 TextField("Company phone", text: $companyPhone)
                     .keyboardType(.phonePad)
                     .textContentType(.telephoneNumber)
-                TextField("Company address", text: $companyAddress, axis: .vertical)
-                    .textContentType(.fullStreetAddress)
+                AddressField(title: "Company address", value: $companyAddress)
             }
             .brandRow()
         } else {
@@ -458,7 +465,7 @@ struct InviteSignupView: View {
         if invite.isNewCompany {
             body["company_name"] = companyName.trimmed
             body["company_phone"] = companyPhone.trimmed
-            body["company_address"] = companyAddress.trimmed
+            body["company_address"] = companyAddress.text.trimmed
         }
         do {
             let response = try await session.api.signup(body)

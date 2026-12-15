@@ -769,11 +769,20 @@ final class APIClient {
     func downloadFile(_ path: String, query: [String: String?] = [:], fallbackName: String) async throws -> URL {
         let (data, http) = try await self.data("GET", path, query: query)
         let name = Self.filename(from: http) ?? fallbackName
-        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("Downloads", isDirectory: true)
+        let dir = Self.downloadsFolder
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         let fileURL = dir.appendingPathComponent(name)
         try data.write(to: fileURL, options: .atomic)
         return fileURL
+    }
+
+    private static var downloadsFolder: URL {
+        FileManager.default.temporaryDirectory.appendingPathComponent("Downloads", isDirectory: true)
+    }
+
+    /// Deletes downloaded invoice PDFs, mileage CSVs and exports (on sign out).
+    static func clearDownloads() {
+        try? FileManager.default.removeItem(at: downloadsFolder)
     }
 
     private static func filename(from response: HTTPURLResponse) -> String? {

@@ -536,9 +536,12 @@ struct DeliveryDetailView: View {
     private func load(quiet: Bool = false) async {
         do {
             let result = try await session.api.delivery(id: deliveryId)
+            // Only refill the Final price box if it still shows the saved price: the 30 second refresh
+            // must not wipe out a price the admin is typing.
+            let untouched = finalPriceText.trimmed == Self.priceText(detail?.delivery.finalPrice)
             detail = result
             loadError = nil
-            if !savingPrice { finalPriceText = Self.priceText(result.delivery.finalPrice) }
+            if !savingPrice && untouched { finalPriceText = Self.priceText(result.delivery.finalPrice) }
         } catch {
             guard let message = userMessage(for: error) else { return }
             if detail == nil { loadError = message } else if !quiet { errorMessage = message }

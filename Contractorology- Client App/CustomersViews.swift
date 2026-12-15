@@ -255,7 +255,7 @@ struct CustomerDetailView: View {
     @State private var inviting = false
     @State private var name = ""
     @State private var phone = ""
-    @State private var address = ""
+    @State private var address = AddressValue()
     @State private var billing = "per_delivery"
     @State private var billingEmail = ""
     @State private var billingAttn = ""
@@ -277,7 +277,7 @@ struct CustomerDetailView: View {
                 TextField("Name", text: $name)
                 TextField("Phone", text: $phone)
                     .keyboardType(.phonePad)
-                TextField("Address", text: $address, axis: .vertical)
+                AddressField(title: "Address", value: $address)
             }
             .brandRow()
 
@@ -455,7 +455,7 @@ struct CustomerDetailView: View {
         current = c
         name = c.name ?? ""
         phone = c.phone ?? ""
-        address = c.address ?? ""
+        address = AddressValue(text: c.address ?? "")
         billing = c.billing ?? "per_delivery"
         billingEmail = c.billingEmail ?? ""
         billingAttn = c.billingAttn ?? ""
@@ -464,8 +464,10 @@ struct CustomerDetailView: View {
 
     private func loadRelated() async {
         do {
-            deliveries = try await session.api.deliveries(status: "all", companyId: company.id, limit: 50)
-            users = try await session.api.adminCompanyUsers(companyId: company.id)
+            async let deliveriesRequest = session.api.deliveries(status: "all", companyId: company.id, limit: 50)
+            async let usersRequest = session.api.adminCompanyUsers(companyId: company.id)
+            deliveries = try await deliveriesRequest
+            users = try await usersRequest
             sectionError = nil
         } catch {
             if let message = userMessage(for: error) { sectionError = message }
@@ -514,7 +516,7 @@ struct CustomerDetailView: View {
             let updated = try await session.clients.update(id: company.id, [
                 "name": name.trimmed,
                 "phone": phone.trimmed,
-                "address": address.trimmed,
+                "address": address.text.trimmed,
                 "billing": billing,
                 "billing_email": billingEmail.trimmed,
                 "billing_attn": billingAttn.trimmed,

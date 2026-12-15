@@ -15,7 +15,7 @@ struct TeamView: View {
 
     @State private var name = ""
     @State private var phone = ""
-    @State private var address = ""
+    @State private var address = AddressValue()
     @State private var savingCompany = false
     @State private var savedNotice = false
 
@@ -24,7 +24,7 @@ struct TeamView: View {
 
     private var companyChanged: Bool {
         name.trimmed != (company?.name ?? "") || phone.trimmed != (company?.phone ?? "")
-            || address.trimmed != (company?.address ?? "")
+            || address.text.trimmed != (company?.address ?? "")
     }
 
     var body: some View {
@@ -92,7 +92,7 @@ struct TeamView: View {
                 TextField("Company name", text: $name)
                 TextField("Phone", text: $phone)
                     .keyboardType(.phonePad)
-                TextField("Address", text: $address, axis: .vertical)
+                AddressField(title: "Address", value: $address)
                 Button {
                     Task { await saveCompany() }
                 } label: {
@@ -162,14 +162,20 @@ struct TeamView: View {
 
     private func load() async {
         do {
-            let response = try await session.api.company()
-            let openInvites = try await session.api.companyInvites()
+            async let companyRequest = session.api.company()
+            async let invitesRequest = session.api.companyInvites()
+            let response = try await companyRequest
+            let openInvites = try await invitesRequest
+            // Keep company info the owner is in the middle of editing (a reload after inviting, for example).
+            let keepEdits = loaded && companyChanged
             company = response.company
             users = response.users ?? []
             invites = openInvites
-            name = company?.name ?? ""
-            phone = company?.phone ?? ""
-            address = company?.address ?? ""
+            if !keepEdits {
+                name = company?.name ?? ""
+                phone = company?.phone ?? ""
+                address = AddressValue(text: company?.address ?? "")
+            }
             loaded = true
             loadError = nil
         } catch {
@@ -182,7 +188,9 @@ struct TeamView: View {
         savingCompany = true
         defer { savingCompany = false }
         do {
-            company = try await session.api.updateCompany(["name": name.trimmed, "phone": phone.trimmed, "address": address.trimmed])
+            company = try await session.api.updateCompany([
+                "name": name.trimmed, "phone": phone.trimmed, "address": address.text.trimmed,
+            ])
             savedNotice = true
         } catch {
             errorMessage = userMessage(for: error)

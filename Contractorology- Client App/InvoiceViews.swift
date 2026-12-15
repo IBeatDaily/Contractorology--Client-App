@@ -61,6 +61,10 @@ struct InvoicesView: View {
             .onChange(of: scenePhase) { _, phase in
                 if phase == .active { Task { await load(quiet: true) } }
             }
+            // Coming back from an invoice marked sent, paid or void: show the new status right away.
+            .onAppear {
+                if invoices != nil { Task { await load(quiet: true) } }
+            }
             .errorAlert($errorMessage)
     }
 

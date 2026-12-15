@@ -7,8 +7,9 @@ struct NewDeliveryTab: View {
     }
 }
 
-/// The last pickup used, remembered between bookings.
-private struct RememberedPickup: Codable {
+/// The last pickup used, remembered between bookings. Cleared on sign out so the next login on this
+/// phone doesn't get another company's pickup.
+struct RememberedPickup: Codable {
     var name: String
     var address: String
     var contact: String
@@ -27,6 +28,10 @@ private struct RememberedPickup: Codable {
         if let data = try? JSONEncoder().encode(self) {
             UserDefaults.standard.set(data, forKey: Self.key)
         }
+    }
+
+    static func clear() {
+        UserDefaults.standard.removeObject(forKey: key)
     }
 }
 
@@ -85,7 +90,8 @@ struct DeliveryFormView: View {
     @State private var showsPrices = false
     @State private var prepared = false
     @State private var prepareError: String?
-    @State private var original: (pickup: String, dropoff: String)?
+    /// Editing: the saved addresses and miles, to tell what the user changed.
+    @State private var original: (pickup: String, dropoff: String, miles: Double?)?
     @State private var saving = false
     @State private var errorMessage: String?
     @State private var created: Delivery?
@@ -298,7 +304,8 @@ struct DeliveryFormView: View {
 
     private func prepare() async {
         prepareError = nil
-        rates = try? await session.api.rates()
+        // The rate sheet loads alongside the rest; the form still works without it (no estimate).
+        async let loadedRates = try? session.api.rates()
         do {
             switch mode {
             case .create:
@@ -331,6 +338,7 @@ struct DeliveryFormView: View {
                 fill(from: d)
                 showsPrices = isAdmin || d.pricesVisible
             }
+            rates = await loadedRates
             prepared = true
         } catch {
             if let message = userMessage(for: error) { prepareError = message }
@@ -369,8 +377,9 @@ struct DeliveryFormView: View {
         rush = d.rush ?? false
         afterHours = d.afterHours ?? false
         extraStops = d.extraStops ?? 0
-        miles = d.milesSource == "route" ? d.miles : nil
-        original = (d.pickupAddress ?? "", d.dropoffAddress ?? "")
+        // Show the saved miles whatever their source, so miles the admin typed in aren't hidden.
+        miles = d.miles
+        original = (d.pickupAddress ?? "", d.dropoffAddress ?? "", d.miles)
     }
 
     #if DEBUG
@@ -439,7 +448,10 @@ struct DeliveryFormView: View {
         ]
 
         let addressesChanged = original.map { $0.pickup != pickup.text || $0.dropoff != dropoff.text } ?? true
-        if let miles,
+        if isEdit && !addressesChanged && original?.miles != nil {
+            // Same addresses and the delivery already has miles (route or typed in by the admin):
+            // leave them alone rather than replacing them with a fresh route.
+        } else if let miles,
            let pickupLat = pickup.latitude, let pickupLng = pickup.longitude,
            let dropoffLat = dropoff.latitude, let dropoffLng = dropoff.longitude {
             // Both picked from suggestions: send the route miles and coordinates.

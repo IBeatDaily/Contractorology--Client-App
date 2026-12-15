@@ -15,6 +15,13 @@ final class ImageLoader {
         cache.countLimit = 150
     }
 
+    /// Drops every cached image (on sign out).
+    func clear() {
+        cache.removeAllObjects()
+        inFlight.values.forEach { $0.cancel() }
+        inFlight.removeAll()
+    }
+
     func cached(_ path: String) -> UIImage? {
         cache.object(forKey: path as NSString)
     }

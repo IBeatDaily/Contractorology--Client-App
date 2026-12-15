@@ -29,8 +29,7 @@ final class AppSession {
                 self.signedOutNotice = "You've been signed out. Please log in again."
             }
             self.phase = .loggedOut
-            self.clients.clear()
-            self.inviteRequests.clear()
+            self.clearLocalData()
         }
     }
 
@@ -80,8 +79,18 @@ final class AppSession {
 
     func signOutLocally() {
         api.setToken(nil)
+        clearLocalData()
+        phase = .loggedOut
+    }
+
+    /// Forgets everything the last login left on the phone, so the next person to log in here
+    /// never sees it: cached clients, invite requests, photos, downloaded PDFs and exports, and
+    /// the remembered pickup.
+    private func clearLocalData() {
         clients.clear()
         inviteRequests.clear()
-        phase = .loggedOut
+        ImageLoader.shared.clear()
+        APIClient.clearDownloads()
+        RememberedPickup.clear()
     }
 }

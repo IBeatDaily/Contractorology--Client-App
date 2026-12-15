@@ -30,38 +30,46 @@ struct AddressValue: Equatable {
     }
 }
 
-/// Address suggestions from MapKit, biased to the Portland area.
+/// Address and business suggestions from MapKit, biased to the Portland area.
+/// Main actor isolated: MapKit calls the delegate on the main thread and `results` drives the UI.
+@MainActor
 @Observable
 final class AddressCompleter: NSObject {
     private(set) var results: [MKLocalSearchCompletion] = []
 
-    @ObservationIgnored private let completer = MKLocalSearchCompleter()
+    /// Made on first use, not in `init`: SwiftUI builds a throwaway `AddressCompleter` every time a form
+    /// with an `AddressField` re-renders (`@State` evaluates its initial value each time), so `init` must be cheap.
+    @ObservationIgnored private var searchCompleter: MKLocalSearchCompleter?
 
+    private var completer: MKLocalSearchCompleter {
+        if let searchCompleter { return searchCompleter }
+        let made = MKLocalSearchCompleter()
+        made.delegate = self
+        made.region = Self.portlandRegion
+        made.resultTypes = [.address, .pointOfInterest]
+        searchCompleter = made
+        return made
+    }
+
+    /// About 80 km across, centered on downtown Portland, OR.
     static let portlandRegion = MKCoordinateRegion(
         center: CLLocationCoordinate2D(latitude: 45.5152, longitude: -122.6784),
-        span: MKCoordinateSpan(latitudeDelta: 1.2, longitudeDelta: 1.2)
+        latitudinalMeters: 80_000,
+        longitudinalMeters: 80_000
     )
-
-    override init() {
-        super.init()
-        completer.delegate = self
-        completer.region = Self.portlandRegion
-        completer.resultTypes = [.address, .pointOfInterest]
-    }
 
     func update(query: String) {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmed.count < 3 {
-            completer.cancel()
-            results = []
+            clear()
         } else {
             completer.queryFragment = trimmed
         }
     }
 
     func clear() {
-        completer.cancel()
-        results = []
+        searchCompleter?.cancel()
+        if !results.isEmpty { results = [] }
     }
 
     /// Looks up the coordinate for a suggestion.
@@ -72,10 +80,32 @@ final class AddressCompleter: NSObject {
         guard let item = response.mapItems.first else {
             throw APIError.network("Couldn't find that address. Try another suggestion or type it in.")
         }
-        let text = Self.displayText(for: completion)
+        let text = Self.displayText(for: item) ?? Self.displayText(for: completion)
         let coordinate = item.placemark.coordinate
         return AddressValue(text: text, latitude: coordinate.latitude, longitude: coordinate.longitude,
                             pickedText: text, mapItem: item)
+    }
+
+    /// "Name, street, city, state ZIP" for a business, or just "street, city, state ZIP" for a plain address.
+    /// Returns nil when MapKit didn't give enough pieces to build an address.
+    static func displayText(for item: MKMapItem) -> String? {
+        let placemark = item.placemark
+        let street = [placemark.subThoroughfare, placemark.thoroughfare]
+            .compactMap { $0?.nilIfBlank }
+            .joined(separator: " ")
+        let stateZip = [placemark.administrativeArea, placemark.postalCode]
+            .compactMap { $0?.nilIfBlank }
+            .joined(separator: " ")
+        let addressParts = [street, placemark.locality ?? "", stateZip].filter { !$0.isEmpty }
+        guard !street.isEmpty || addressParts.count >= 2 else { return nil }
+        let address = addressParts.joined(separator: ", ")
+
+        // A plain address comes back with its street as the name; a business has its own name.
+        if let name = item.name?.nilIfBlank,
+           item.pointOfInterestCategory != nil || (name != street && !address.hasPrefix(name)) {
+            return "\(name), \(address)"
+        }
+        return address
     }
 
     static func displayText(for completion: MKLocalSearchCompletion) -> String {
