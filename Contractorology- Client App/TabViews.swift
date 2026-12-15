@@ -6,6 +6,7 @@ struct DeliveryRoute: Hashable {
     let id: String
 }
 
+#if ADMIN
 struct InvoiceRoute: Hashable {
     let id: String
 }
@@ -13,6 +14,7 @@ struct InvoiceRoute: Hashable {
 struct CompanyRoute: Hashable {
     let company: Company
 }
+#endif
 
 extension View {
     /// Registers the detail screens every tab can push.
@@ -21,12 +23,14 @@ extension View {
             .navigationDestination(for: DeliveryRoute.self) { route in
                 DeliveryDetailView(deliveryId: route.id, isAdmin: isAdmin)
             }
+            #if ADMIN
             .navigationDestination(for: InvoiceRoute.self) { route in
                 InvoiceDetailView(invoiceId: route.id)
             }
             .navigationDestination(for: CompanyRoute.self) { route in
                 CustomerDetailView(company: route.company)
             }
+            #endif
     }
 }
 
@@ -97,6 +101,7 @@ struct CustomerTabView: View {
 
 // MARK: - Admin tabs
 
+#if ADMIN
 struct AdminTabView: View {
     @Environment(AppSession.self) private var session
     @Environment(\.scenePhase) private var scenePhase
@@ -144,3 +149,4 @@ struct AdminTabView: View {
         await requests
     }
 }
+#endif

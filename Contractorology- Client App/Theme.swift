@@ -223,6 +223,7 @@ struct StatusPill: View {
     }
 }
 
+#if ADMIN
 struct InvoiceStatusPill: View {
     let invoice: Invoice
     var today: String = Fmt.today
@@ -248,6 +249,7 @@ struct InvoiceStatusPill: View {
             .overlay(Capsule().strokeBorder(stroke, lineWidth: 1.5))
     }
 }
+#endif
 
 // MARK: - Loading, empty and error states
 

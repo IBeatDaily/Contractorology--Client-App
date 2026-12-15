@@ -18,11 +18,16 @@ struct RootView: View {
                     .transition(.opacity)
             case .loggedIn(let user):
                 Group {
+                    #if ADMIN
                     if user.roleKind == .admin {
                         AdminTabView()
                     } else {
                         CustomerTabView(user: user)
                     }
+                    #else
+                    // The customer build never routes an admin login here (AppSession turns it away).
+                    CustomerTabView(user: user)
+                    #endif
                 }
                 .id(user.id)
                 .transition(.opacity)

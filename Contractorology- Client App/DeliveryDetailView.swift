@@ -20,6 +20,7 @@ struct DeliveryDetailView: View {
     @State private var confirmCancel = false
     @State private var cancelBlockedMessage: String?
 
+    #if ADMIN
     // Admin
     @State private var confirmStatus: DeliveryStatus?
     @State private var forceDeliverMessage: String?
@@ -27,6 +28,7 @@ struct DeliveryDetailView: View {
     @State private var confirmResetLink = false
     @State private var finalPriceText = ""
     @State private var savingPrice = false
+    #endif
 
     private var delivery: Delivery? { detail?.delivery }
 
@@ -95,6 +97,7 @@ struct DeliveryDetailView: View {
         } message: {
             Text(cancelBlockedMessage ?? "")
         }
+        #if ADMIN
         .confirmationDialog(
             confirmStatus.map { "Mark \(StatusPill.defaultLabel(for: $0).lowercased())?" } ?? "",
             isPresented: Binding(get: { confirmStatus != nil }, set: { if !$0 { confirmStatus = nil } }),
@@ -125,6 +128,7 @@ struct DeliveryDetailView: View {
         } message: {
             Text("The old link stops working.")
         }
+        #endif
     }
 
     private struct PhotoSelection: Identifiable { let id: String }
@@ -159,9 +163,11 @@ struct DeliveryDetailView: View {
                 priceSection(d)
             }
 
+            #if ADMIN
             if isAdmin {
                 adminSection(d)
             }
+            #endif
 
             timelineSection
 
@@ -313,35 +319,52 @@ struct DeliveryDetailView: View {
     @ViewBuilder
     private func priceSection(_ d: Delivery) -> some View {
         Section("Price") {
+            #if ADMIN
             if isAdmin {
-                DetailRow(title: "Estimate", value: d.priceEstimate.map { Fmt.money($0) } ?? "No miles yet")
-                HStack {
-                    Text("Final price")
-                    Spacer()
-                    TextField("Not set", text: $finalPriceText)
-                        .keyboardType(.decimalPad)
-                        .multilineTextAlignment(.trailing)
-                        .frame(maxWidth: 140)
-                }
-                Button {
-                    Task { await saveFinalPrice() }
-                } label: {
-                    HStack {
-                        Text("Save final price")
-                        if savingPrice { Spacer(); ProgressView() }
-                    }
-                }
-                .disabled(savingPrice || finalPriceText.trimmed == Self.priceText(d.finalPrice))
-            } else if let final = d.finalPrice {
-                LabeledContent("Price", value: Fmt.money(final))
-            } else if let estimate = d.priceEstimate {
-                LabeledContent("Estimate", value: Fmt.money(estimate))
+                adminPriceRows(d)
             } else {
-                Text("Price will be set once the miles are known.")
-                    .foregroundStyle(Brand.secondaryText)
+                customerPriceRows(d)
             }
+            #else
+            customerPriceRows(d)
+            #endif
         }
         .brandRow()
+    }
+
+    @ViewBuilder
+    private func customerPriceRows(_ d: Delivery) -> some View {
+        if let final = d.finalPrice {
+            LabeledContent("Price", value: Fmt.money(final))
+        } else if let estimate = d.priceEstimate {
+            LabeledContent("Estimate", value: Fmt.money(estimate))
+        } else {
+            Text("Price will be set once the miles are known.")
+                .foregroundStyle(Brand.secondaryText)
+        }
+    }
+
+    #if ADMIN
+    @ViewBuilder
+    private func adminPriceRows(_ d: Delivery) -> some View {
+        DetailRow(title: "Estimate", value: d.priceEstimate.map { Fmt.money($0) } ?? "No miles yet")
+        HStack {
+            Text("Final price")
+            Spacer()
+            TextField("Not set", text: $finalPriceText)
+                .keyboardType(.decimalPad)
+                .multilineTextAlignment(.trailing)
+                .frame(maxWidth: 140)
+        }
+        Button {
+            Task { await saveFinalPrice() }
+        } label: {
+            HStack {
+                Text("Save final price")
+                if savingPrice { Spacer(); ProgressView() }
+            }
+        }
+        .disabled(savingPrice || finalPriceText.trimmed == Self.priceText(d.finalPrice))
     }
 
     @ViewBuilder
@@ -375,6 +398,7 @@ struct DeliveryDetailView: View {
         }
         .brandRow()
     }
+    #endif
 
     @ViewBuilder
     private var timelineSection: some View {
@@ -417,61 +441,15 @@ struct DeliveryDetailView: View {
     private func actionsSection(_ d: Delivery) -> some View {
         let status = d.statusKind
         Section {
+            #if ADMIN
             if isAdmin {
-                switch status {
-                case .new:
-                    Button("Accept") { Task { await changeStatus(.accepted) } }
-                        .buttonStyle(LimeButtonStyle())
-                case .accepted:
-                    Button("Mark picked up") { confirmStatus = .pickedUp }
-                        .buttonStyle(LimeButtonStyle())
-                case .pickedUp:
-                    Button("Mark delivered") { confirmStatus = .delivered }
-                        .buttonStyle(LimeButtonStyle())
-                default:
-                    EmptyView()
-                }
-                Button("Open in Driver app") {
-                    if let url = URL(string: "contractorologydriver://delivery/\(d.id)") {
-                        // Does nothing visible if the driver app isn't installed.
-                        openURL(url) { _ in }
-                    }
-                }
-                .buttonStyle(PrimaryButtonStyle())
-                Button("Edit") { showEdit = true }
-                    .buttonStyle(PrimaryButtonStyle(fill: Brand.steel, text: .white))
-                if status == .new || status == .accepted || status == .pickedUp {
-                    Button("Cancel delivery", role: .destructive) { confirmStatus = .cancelled }
-                        .buttonStyle(PrimaryButtonStyle(fill: Brand.danger, text: .white))
-                }
+                adminActions(d, status: status)
             } else {
-                if status == .new {
-                    Button("Edit") { showEdit = true }
-                        .buttonStyle(PrimaryButtonStyle())
-                }
-                if status == .new || status == .accepted {
-                    Button("Cancel delivery", role: .destructive) { confirmCancel = true }
-                        .buttonStyle(PrimaryButtonStyle(fill: Brand.danger, text: .white))
-                }
-                Button {
-                    Task { await shareLink(reset: false) }
-                } label: {
-                    Label("Share tracking link", systemImage: "square.and.arrow.up")
-                }
-                .buttonStyle(LimeButtonStyle())
-                HStack(spacing: 12) {
-                    Link(destination: Contact.callURL) {
-                        Label("Call Brandon", systemImage: "phone.fill")
-                            .frame(maxWidth: .infinity)
-                    }
-                    .buttonStyle(PrimaryButtonStyle())
-                    Link(destination: Contact.textURL) {
-                        Label("Text Brandon", systemImage: "message.fill")
-                            .frame(maxWidth: .infinity)
-                    }
-                    .buttonStyle(PrimaryButtonStyle())
-                }
+                customerActions(status: status)
             }
+            #else
+            customerActions(status: status)
+            #endif
         }
         .listRowBackground(Color.clear)
         .listRowInsets(EdgeInsets(top: 6, leading: 0, bottom: 6, trailing: 0))
@@ -479,8 +457,71 @@ struct DeliveryDetailView: View {
         .disabled(working)
     }
 
+    #if ADMIN
+    @ViewBuilder
+    private func adminActions(_ d: Delivery, status: DeliveryStatus) -> some View {
+        switch status {
+        case .new:
+            Button("Accept") { Task { await changeStatus(.accepted) } }
+                .buttonStyle(LimeButtonStyle())
+        case .accepted:
+            Button("Mark picked up") { confirmStatus = .pickedUp }
+                .buttonStyle(LimeButtonStyle())
+        case .pickedUp:
+            Button("Mark delivered") { confirmStatus = .delivered }
+                .buttonStyle(LimeButtonStyle())
+        default:
+            EmptyView()
+        }
+        Button("Open in Driver app") {
+            if let url = URL(string: "contractorologydriver://delivery/\(d.id)") {
+                // Does nothing visible if the driver app isn't installed.
+                openURL(url) { _ in }
+            }
+        }
+        .buttonStyle(PrimaryButtonStyle())
+        Button("Edit") { showEdit = true }
+            .buttonStyle(PrimaryButtonStyle(fill: Brand.steel, text: .white))
+        if status == .new || status == .accepted || status == .pickedUp {
+            Button("Cancel delivery", role: .destructive) { confirmStatus = .cancelled }
+                .buttonStyle(PrimaryButtonStyle(fill: Brand.danger, text: .white))
+        }
+    }
+    #endif
+
+    @ViewBuilder
+    private func customerActions(status: DeliveryStatus) -> some View {
+        if status == .new {
+            Button("Edit") { showEdit = true }
+                .buttonStyle(PrimaryButtonStyle())
+        }
+        if status == .new || status == .accepted {
+            Button("Cancel delivery", role: .destructive) { confirmCancel = true }
+                .buttonStyle(PrimaryButtonStyle(fill: Brand.danger, text: .white))
+        }
+        Button {
+            Task { await shareLink(reset: false) }
+        } label: {
+            Label("Share tracking link", systemImage: "square.and.arrow.up")
+        }
+        .buttonStyle(LimeButtonStyle())
+        HStack(spacing: 12) {
+            Link(destination: Contact.callURL) {
+                Label("Call Brandon", systemImage: "phone.fill")
+                    .frame(maxWidth: .infinity)
+            }
+            .buttonStyle(PrimaryButtonStyle())
+            Link(destination: Contact.textURL) {
+                Label("Text Brandon", systemImage: "message.fill")
+                    .frame(maxWidth: .infinity)
+            }
+            .buttonStyle(PrimaryButtonStyle())
+        }
+    }
+
     @ViewBuilder
     private var shareMenu: some View {
+        #if ADMIN
         if isAdmin {
             Menu {
                 Button {
@@ -497,16 +538,24 @@ struct DeliveryDetailView: View {
                 Label("Share", systemImage: "square.and.arrow.up")
             }
         } else {
-            Button {
-                Task { await shareLink(reset: false) }
-            } label: {
-                Label("Share tracking link", systemImage: "square.and.arrow.up")
-            }
+            shareButton
+        }
+        #else
+        shareButton
+        #endif
+    }
+
+    private var shareButton: some View {
+        Button {
+            Task { await shareLink(reset: false) }
+        } label: {
+            Label("Share tracking link", systemImage: "square.and.arrow.up")
         }
     }
 
     // MARK: Helpers
 
+    #if ADMIN
     private func actionTitle(for status: DeliveryStatus) -> String {
         switch status {
         case .pickedUp: "Mark picked up"
@@ -530,18 +579,23 @@ struct DeliveryDetailView: View {
         guard let value else { return "" }
         return value.formatted(.number.precision(.fractionLength(0...2)).grouping(.never))
     }
+    #endif
 
     // MARK: Actions
 
     private func load(quiet: Bool = false) async {
         do {
             let result = try await session.api.delivery(id: deliveryId)
+            #if ADMIN
             // Only refill the Final price box if it still shows the saved price: the 30 second refresh
             // must not wipe out a price the admin is typing.
             let untouched = finalPriceText.trimmed == Self.priceText(detail?.delivery.finalPrice)
+            #endif
             detail = result
             loadError = nil
+            #if ADMIN
             if !savingPrice && untouched { finalPriceText = Self.priceText(result.delivery.finalPrice) }
+            #endif
         } catch {
             guard let message = userMessage(for: error) else { return }
             if detail == nil { loadError = message } else if !quiet { errorMessage = message }
@@ -552,7 +606,9 @@ struct DeliveryDetailView: View {
         if let detail {
             self.detail = DeliveryDetail(delivery: updated, photos: detail.photos, events: detail.events)
         }
+        #if ADMIN
         finalPriceText = Self.priceText(updated.finalPrice)
+        #endif
         // Reload so the timeline picks up the new history line.
         Task { await load(quiet: true) }
     }
@@ -564,10 +620,14 @@ struct DeliveryDetailView: View {
             let updated = try await session.api.setStatus(id: deliveryId, status: status.rawValue, note: note, force: force)
             applyUpdate(updated)
         } catch let error as APIError where error.status == 409 {
+            #if ADMIN
             if status == .delivered && isAdmin && !force {
                 forceReason = ""
                 forceDeliverMessage = error.errorDescription
-            } else if status == .cancelled && !isAdmin {
+                return
+            }
+            #endif
+            if status == .cancelled && !isAdmin {
                 cancelBlockedMessage = error.errorDescription
             } else {
                 errorMessage = error.errorDescription
@@ -577,6 +637,7 @@ struct DeliveryDetailView: View {
         }
     }
 
+    #if ADMIN
     private func forceDeliver() async {
         let reason = forceReason.trimmed
         forceReason = ""
@@ -586,6 +647,7 @@ struct DeliveryDetailView: View {
         }
         await changeStatus(.delivered, note: reason, force: true)
     }
+    #endif
 
     private func shareLink(reset: Bool) async {
         working = true
@@ -601,6 +663,7 @@ struct DeliveryDetailView: View {
         }
     }
 
+    #if ADMIN
     private func saveFinalPrice() async {
         let text = finalPriceText.trimmed.replacingOccurrences(of: "$", with: "").replacingOccurrences(of: ",", with: "")
         var body: JSONBody = [:]
@@ -621,4 +684,5 @@ struct DeliveryDetailView: View {
             errorMessage = userMessage(for: error)
         }
     }
+    #endif
 }

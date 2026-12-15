@@ -39,22 +39,32 @@ struct DeliveryFormView: View {
     enum Mode {
         /// A customer booking for their company.
         case create
+        #if ADMIN
         /// The admin booking for a customer (requires a customer).
         case adminCreate
+        #endif
         /// Editing an existing delivery.
         case edit(Delivery, isAdmin: Bool)
     }
 
     let mode: Mode
+    var onSaved: ((Delivery) -> Void)?
+
+    #if ADMIN
     /// Admin only: the customer to pre-pick.
     var presetCompanyId: String?
-    var onSaved: ((Delivery) -> Void)?
 
     init(mode: Mode, presetCompanyId: String? = nil, onSaved: ((Delivery) -> Void)? = nil) {
         self.mode = mode
         self.presetCompanyId = presetCompanyId
         self.onSaved = onSaved
     }
+    #else
+    init(mode: Mode, onSaved: ((Delivery) -> Void)? = nil) {
+        self.mode = mode
+        self.onSaved = onSaved
+    }
+    #endif
 
     @Environment(AppSession.self) private var session
     @Environment(\.dismiss) private var dismiss
@@ -78,10 +88,12 @@ struct DeliveryFormView: View {
     @State private var rush = false
     @State private var afterHours = false
     @State private var extraStops = 0
+    #if ADMIN
     /// Admin create: the client this delivery is for.
     @State private var client: Company?
     /// What the last picked client put in the pickup, so picking another client can replace it.
     @State private var autoFilledPickup: (name: String, address: String)?
+    #endif
 
     // Supporting state
     @State private var miles: Double?
@@ -106,12 +118,18 @@ struct DeliveryFormView: View {
     }
 
     private var isAdminCreate: Bool {
+        #if ADMIN
         if case .adminCreate = mode { return true }
+        #endif
         return false
     }
 
     private var canSubmit: Bool {
+        #if ADMIN
         !dropoff.text.trimmed.isEmpty && !saving && (!isAdminCreate || client != nil)
+        #else
+        !dropoff.text.trimmed.isEmpty && !saving
+        #endif
     }
 
     private var routeKey: String { "\(pickup.coordinateKey)|\(dropoff.coordinateKey)" }
@@ -158,6 +176,7 @@ struct DeliveryFormView: View {
     private var form: some View {
         ScrollViewReader { proxy in
         Form {
+            #if ADMIN
             if isAdminCreate {
                 Section("Customer") {
                     ClientPickerField(selection: $client)
@@ -168,6 +187,7 @@ struct DeliveryFormView: View {
                 }
                 .brandRow()
             }
+            #endif
 
             Section("PO") {
                 TextField("PO number", text: $poNumber)
@@ -325,6 +345,7 @@ struct DeliveryFormView: View {
                 #if DEBUG
                 if DemoMode.isOn { fillDemoBooking() }
                 #endif
+            #if ADMIN
             case .adminCreate:
                 showsPrices = true
                 if let presetCompanyId {
@@ -334,6 +355,7 @@ struct DeliveryFormView: View {
                     client = preset
                     if let preset { fillPickup(from: preset) }
                 }
+            #endif
             case .edit(let d, let isAdmin):
                 fill(from: d)
                 showsPrices = isAdmin || d.pricesVisible
@@ -345,6 +367,7 @@ struct DeliveryFormView: View {
         }
     }
 
+    #if ADMIN
     /// Picking a client fills the pickup name and address from the client. Each field is only replaced
     /// if it's empty or still holds what the last picked client put there, so anything the admin typed stays.
     private func fillPickup(from client: Company) {
@@ -355,6 +378,7 @@ struct DeliveryFormView: View {
         autoFilledPickup = (nameUntouched ? pickupName : autoFilledPickup?.name ?? "",
                             addressUntouched ? pickup.text : autoFilledPickup?.address ?? "")
     }
+    #endif
 
     private func fill(from d: Delivery) {
         poNumber = d.poNumber ?? ""
@@ -468,7 +492,9 @@ struct DeliveryFormView: View {
             }
         }
 
+        #if ADMIN
         if isAdminCreate, let client { body["company_id"] = client.id }
+        #endif
         return body
     }
 
@@ -478,15 +504,13 @@ struct DeliveryFormView: View {
         defer { saving = false }
         do {
             switch mode {
+            #if ADMIN
             case .create, .adminCreate:
-                let delivery = try await session.api.createDelivery(buildBody())
-                if case .create = mode {
-                    RememberedPickup(name: pickupName.trimmed, address: pickup.text.trimmed,
-                                     contact: pickupContact.trimmed, phone: pickupPhone.trimmed,
-                                     latitude: pickup.latitude, longitude: pickup.longitude).save()
-                }
-                created = delivery
-                onSaved?(delivery)
+                try await create()
+            #else
+            case .create:
+                try await create()
+            #endif
             case .edit(let d, _):
                 let delivery = try await session.api.updateDelivery(id: d.id, buildBody())
                 onSaved?(delivery)
@@ -494,6 +518,18 @@ struct DeliveryFormView: View {
         } catch {
             errorMessage = userMessage(for: error)
         }
+    }
+
+    /// POST /deliveries for a new booking (customer, or the admin booking for a client).
+    private func create() async throws {
+        let delivery = try await session.api.createDelivery(buildBody())
+        if case .create = mode {
+            RememberedPickup(name: pickupName.trimmed, address: pickup.text.trimmed,
+                             contact: pickupContact.trimmed, phone: pickupPhone.trimmed,
+                             latitude: pickup.latitude, longitude: pickup.longitude).save()
+        }
+        created = delivery
+        onSaved?(delivery)
     }
 
     private func shareTracking(_ delivery: Delivery) async {
@@ -525,7 +561,9 @@ struct DeliveryFormView: View {
         afterHours = false
         extraStops = 0
         miles = nil
+        #if ADMIN
         if isAdminCreate { client = nil }
+        #endif
     }
 }
 

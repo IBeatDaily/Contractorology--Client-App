@@ -1,3 +1,6 @@
+#if ADMIN
+// Admin build only (the "Contractorology Admin" scheme). Not compiled into the customer app.
+
 import SwiftUI
 
 /// Admin "More" tab: mileage, backups, test notification and account.
@@ -332,3 +335,4 @@ struct TestNotificationView: View {
         }
     }
 }
+#endif

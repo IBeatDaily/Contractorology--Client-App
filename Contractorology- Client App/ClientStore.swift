@@ -1,3 +1,6 @@
+#if ADMIN
+// Admin build only (the "Contractorology Admin" scheme). Not compiled into the customer app.
+
 import Foundation
 import Observation
 
@@ -224,3 +227,4 @@ extension Company {
         return parts.isEmpty ? nil : parts.joined(separator: " · ")
     }
 }
+#endif

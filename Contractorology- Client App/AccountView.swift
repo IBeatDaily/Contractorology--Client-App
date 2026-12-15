@@ -94,6 +94,12 @@ struct AccountView: View {
             }
             .brandRow()
 
+            #if ADMIN
+            if isAdmin {
+                ApprovedDevicesSection()
+            }
+            #endif
+
             Section("Help") {
                 Link(destination: Contact.callURL) {
                     Label("Call Brandon \(Contact.brandonPhoneDisplay)", systemImage: "phone")
@@ -225,3 +231,126 @@ struct AccountView: View {
         }
     }
 }
+
+#if ADMIN
+// MARK: - Approved devices (admin build only)
+
+/// The devices approved to log in to the admin account (GET /me/trusted-devices). Swipe to remove one,
+/// which logs it out; its next login needs a new approval.
+struct ApprovedDevicesSection: View {
+    @Environment(AppSession.self) private var session
+
+    @State private var devices: [TrustedDevice]?
+    @State private var approvalOn = true
+    @State private var loadError: String?
+    @State private var errorMessage: String?
+    @State private var pendingRemoval: TrustedDevice?
+    @State private var removing = false
+
+    var body: some View {
+        Section {
+            if let devices {
+                if devices.isEmpty {
+                    Text("No approved devices yet.")
+                        .foregroundStyle(Brand.secondaryText)
+                }
+                ForEach(devices) { device in
+                    row(device)
+                        .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+                            Button("Remove") { pendingRemoval = device }
+                                .tint(Brand.danger)
+                        }
+                }
+            } else if let loadError {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text(loadError)
+                        .foregroundStyle(Brand.secondaryText)
+                    Button("Try again") { Task { await load() } }
+                }
+            } else {
+                HStack(spacing: 8) {
+                    ProgressView()
+                    Text("Loading devices…")
+                        .foregroundStyle(Brand.secondaryText)
+                }
+            }
+        } header: {
+            Text("Approved devices")
+        } footer: {
+            Text(approvalOn
+                 ? "Only these devices can log in to the admin account. Swipe left on one to remove it."
+                 : "Device approval is turned off for the admin account.")
+        }
+        .brandRow()
+        .disabled(removing)
+        .task { await load() }
+        .confirmationDialog(
+            "Remove \(pendingRemoval?.name?.nilIfBlank ?? "this device")?",
+            isPresented: Binding(get: { pendingRemoval != nil }, set: { if !$0 { pendingRemoval = nil } }),
+            titleVisibility: .visible,
+            presenting: pendingRemoval
+        ) { device in
+            Button("Remove", role: .destructive) {
+                Task { await remove(device) }
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: { device in
+            Text(device.isThisDevice
+                 ? "This logs this iPhone out of the admin account now. Logging in again will need a new approval."
+                 : "This logs that device out of the admin account. Its next login will need a new approval.")
+        }
+        .errorAlert($errorMessage)
+    }
+
+    private func row(_ device: TrustedDevice) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 8) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(device.name?.nilIfBlank ?? "Unnamed device")
+                    .font(.headline)
+                Text(Fmt.dateTime(device.lastSeenAt).map { "Last used \($0)" } ?? "Not used yet")
+                    .font(.subheadline)
+                    .foregroundStyle(Brand.secondaryText)
+            }
+            Spacer(minLength: 8)
+            if device.isThisDevice {
+                Text("This iPhone")
+                    .font(.caption.weight(.semibold))
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 4)
+                    .foregroundStyle(Brand.navy)
+                    .background(Capsule().fill(Brand.lime))
+            }
+        }
+        .padding(.vertical, 2)
+        .accessibilityElement(children: .combine)
+    }
+
+    private func load() async {
+        do {
+            let response = try await session.api.trustedDevices()
+            devices = response.devices ?? []
+            approvalOn = response.approvalOn?.value ?? true
+            loadError = nil
+        } catch {
+            guard let message = userMessage(for: error) else { return }
+            if devices == nil { loadError = message } else { errorMessage = message }
+        }
+    }
+
+    private func remove(_ device: TrustedDevice) async {
+        removing = true
+        defer { removing = false }
+        do {
+            try await session.api.removeTrustedDevice(id: device.id)
+            if device.isThisDevice {
+                // The server just logged this phone out: forget the login here too.
+                session.signOutLocally()
+                return
+            }
+            devices?.removeAll { $0.id == device.id }
+        } catch {
+            errorMessage = userMessage(for: error)
+        }
+    }
+}
+#endif

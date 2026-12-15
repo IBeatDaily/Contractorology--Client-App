@@ -39,7 +39,9 @@ struct DeliveriesListView: View {
     @State private var deliveries: [Delivery]?
     @State private var loadError: String?
     @State private var errorMessage: String?
+    #if ADMIN
     @State private var showNewDelivery = false
+    #endif
 
     private var filters: [Filter] { isAdmin ? Filter.admin : Filter.customer }
 
@@ -60,9 +62,11 @@ struct DeliveriesListView: View {
                     .pickerStyle(.segmented)
                     .padding(.horizontal)
                     .padding(.vertical, 8)
+                    #if ADMIN
                     if isAdmin {
                         ClientFilterChip(companyId: $companyId)
                     }
+                    #endif
                 }
                 .background(Brand.background)
             }
@@ -72,7 +76,9 @@ struct DeliveriesListView: View {
             .navigationBarTitleDisplayMode(.inline)
             .brandNavigationBar()
             .searchable(text: $search, placement: .navigationBarDrawer(displayMode: .always), prompt: "Number, PO, job site, address")
+            #if ADMIN
             .toolbar { toolbarContent }
+            #endif
             .task(id: reloadKey) {
                 // Short pause so typing in search doesn't send a request per letter.
                 if !search.isEmpty { try? await Task.sleep(for: .milliseconds(350)) }
@@ -97,12 +103,14 @@ struct DeliveriesListView: View {
             }
             .refreshable { await load() }
             .errorAlert($errorMessage)
+            #if ADMIN
             .sheet(isPresented: $showNewDelivery, onDismiss: { Task { await load(quiet: true) } }) {
                 NavigationStack {
                     DeliveryFormView(mode: .adminCreate)
                         .appDestinations(isAdmin: true)
                 }
             }
+            #endif
     }
 
     @ViewBuilder
@@ -154,6 +162,7 @@ struct DeliveriesListView: View {
         }
     }
 
+    #if ADMIN
     @ToolbarContentBuilder
     private var toolbarContent: some ToolbarContent {
         if isAdmin {
@@ -169,6 +178,7 @@ struct DeliveriesListView: View {
             }
         }
     }
+    #endif
 
     private func load(quiet: Bool = false) async {
         do {

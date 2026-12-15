@@ -1,3 +1,6 @@
+#if ADMIN
+// Admin build only (the "Contractorology Admin" scheme). Not compiled into the customer app.
+
 import SwiftUI
 
 // MARK: - Add or edit a client
@@ -281,3 +284,4 @@ struct DuplicateClientsSheet: View {
         .presentationDetents([.medium, .large])
     }
 }
+#endif

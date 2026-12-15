@@ -25,6 +25,38 @@ Response `200`:
 ```
 Roles: `admin` (Brandon, the driver), `customer_admin` (a customer's account owner), `customer` (customer staff). The driver app should only allow `admin`.
 
+`user.two_step` is `true` when the account has two step login on (admin account only for now).
+
+**Two step login.** If the account has it on and the email and password are right, login answers `401` with
+```json
+{ "error": "Enter the 6 digit code from your authenticator app", "needs_code": true }
+```
+Show a code field and send the same request again with the code added:
+```json
+{ "email": "...", "password": "...", "client": "app", "code": "123456" }
+```
+`code` takes the 6 digit authenticator code or a one time backup code (10 letters and numbers, spaces ignored). A wrong code answers `401` again with `needs_code: true` and a message to show. A wrong password never includes `needs_code`.
+
+**Limits.** `429` means too many wrong tries: 10 on one account locks it for 15 minutes, and 8 wrong tries from one internet address blocks that address for 15 minutes. Show the `error` text.
+
+**Admin device approval.** The admin account can only log in from devices Brandon has approved. Every app and the portal should send a device id and a name with the login (and with `POST /auth/reset`):
+```json
+{ "email": "...", "password": "...", "client": "app", "code": "123456",
+  "device_id": "random string, at least 16 characters, made once and kept in the Keychain",
+  "device_name": "Brandon's iPhone" }
+```
+Make `device_id` once (for example two UUIDs joined) and keep it in the Keychain with `kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly`, so it survives app updates and logouts but never moves to another phone. From a device that isn't approved yet, after the password and code are right, login answers `403`:
+```json
+{ "error": "This device isn't approved for the admin account yet. We emailed you a link ...", "needs_approval": true }
+```
+Brandon gets an email and a push with a link. Show the `error` text and a **Try again** button that sends the same login again (the code can be left out on that try). After he taps Approve in the email (within 30 minutes), that login goes through and the device is remembered. `429` with `needs_approval` means too many new device requests in an hour. Customer logins are never affected.
+
+### GET /me/trusted-devices  (admin)
+`{ approval_on, devices: [{ id, name, approved_at, last_seen_at, last_ip, this_device }] }`
+
+### DELETE /me/trusted-devices/{id}  (admin)
+Removes an approved device and logs it out. Its next login needs a new approval.
+
 ### POST /auth/logout
 Ends the session for the current token.
 
@@ -330,6 +362,8 @@ Register the APNs device token after the user allows notifications and after eve
 ```
 Use `sandbox` for builds run from Xcode (Debug), `production` for TestFlight and App Store builds.
 
+Also send `"bundle_id"` with the app's bundle ID (for example `"com.brandonkoch.Contractorology"`), so pushes are addressed to the right app. It must be one of the apps listed in `APNS_BUNDLE_IDS`, or the server answers `400`. Older apps that leave it out are treated as `APNS_BUNDLE_ID` (the driver app). Pick the environment from the build's provisioning (an app installed from Xcode is `sandbox` even in Release), not from `#if DEBUG`.
+
 ### DELETE /devices/{token}
 Call on logout.
 
@@ -373,9 +407,13 @@ Invoices are never deleted. Use `"status": "void"` instead, so a number is never
   "sent_at": null, "sent_to": null, "paid_at": null, "paid_amount": null, "voided_at": null,
   "source": "portal",                 // portal, invoice_app or import
   "pdf_url": "/api/invoices/uuid/pdf", "filename": "Invoice-1005.pdf",
+  "paid_via": null,                   // "square" when paid through the pay link, "card" when charged to a card on file, null otherwise
+  "pay_url": null,                    // customer pay link; only set when online payment is LIVE and the invoice can be paid
+  "pay_url_test": null,               // the same link while Square is in sandbox mode (for Brandon to try, never for customers)
   "created_at": "...", "updated_at": "..."
 }
 ```
+`GET /invoices` also returns `"online_payments": "off" | "test" | "live"`. Apps can show a Copy pay link button when `pay_url` is set. The invoice PDF already prints the pay link once online payment is live, so emailing the PDF is enough.
 Dates are plain `YYYY-MM-DD`. Totals are worked out by the server from the lines (negative amounts are credits/discounts). `extra` is a short text column, for example `"+0"` or `"+25"` miles over 300.
 
 ### GET /invoices
@@ -520,3 +558,122 @@ POST `/public/bookings` and POST `/public/invite-requests` take `"turnstile_toke
 
 ### POST /admin/invite-requests/{id}/dismiss
 `{ "ok": true }`. Nothing is sent to the person.
+
+## Two step login (admin)
+
+Authenticator app codes (TOTP, 6 digits, 30 seconds, SHA1) plus 8 one time backup codes. Turning it on does not log out devices that are already logged in.
+
+- `GET /me/two-step`: `{ enabled, backup_codes_left }`.
+- `POST /me/two-step/start` `{ current_password }`: `{ key, key_spaced, otpauth_url }`. Nothing is on yet.
+- `POST /me/two-step/confirm` `{ code }`: turns it on, returns `{ enabled: true, backup_codes: [...] }` (shown once).
+- `POST /me/two-step/backup-codes` `{ current_password, code }`: new set, old ones stop working.
+- `POST /me/two-step/disable` `{ current_password, code }`: turns it off.
+- `GET /auth/reset/{token}` now also returns `needs_code`, and `POST /auth/reset` needs `code` for an account with two step login on (`401` with `needs_code: true` if it's missing or wrong).
+
+## Online payments (Square)
+
+Customers pay through `pay_url` on an invoice. That link opens `/pay?t=...`, a page that needs no login. Pay now sends them to a Square hosted checkout page; Square notifies the portal at `/api/square/webhook`, and the portal marks the invoice paid (`status: "paid"`, `paid_via: "square"`) and sends Brandon a push and email. Apps don't need to do anything special: they'll see the new status the next time they load the invoice.
+
+### GET /pay/{token}  (no login)
+What the pay page shows: `state` is `payable`, `processing` (bank payment clearing), `paid`, `void`, `not_ready` (no price yet) or `unavailable` (online payment off), plus the invoice number, total and dates.
+
+### GET /pay/{token}/checkout  (no login)
+Redirects the browser to Square's checkout page, or back to the pay page when there's nothing to pay.
+
+### GET /admin/payments-status  (admin)
+`{ "mode": "off" | "test" | "live", "card_form_ready": true, "webhook_key_set": true, "webhook_url": "...", "last_notice_from_square": {...} }`
+
+## Cards on file (Square)
+
+Deliveries have `card_status`: `null` (no card involved), `needed` (website booking waiting for a card), `saved`, `held` (`hold_amount_cents` is on hold), `charged`, `released` or `failed` (declined when charging). `card_label` is like "Visa ending 1111". Admins also get `card_url` while it's `needed`, to resend to the customer.
+
+### PATCH /invoices/{id} with `{ "status": "sent" }`
+If the invoice's delivery has a card (`held` or `saved`), the card is charged right then. The response adds `card_charge`: `null` when no card was involved, or `{ "status": "succeeded" | "failed" | "processing", "error"?: "..." }`. On `succeeded` the invoice comes back `paid` with `paid_via: "card"`.
+
+### POST /invoices/{id}/charge-card  (admin)
+Charges now (also retries a declined card). Same `card_charge` in the response, plus `{ "status": "skipped", "reason" }` when there's nothing to charge. Safe to call twice.
+
+### GET /invoices
+Each invoice also has `card`: `null` or `{ "status": card_status, "label": "Visa ending 1111" }`. Show a Charge card button when `card.status` is `held`, `saved` or `failed` and the invoice is draft or sent.
+
+### Clients (customer side)
+`POST /deliveries` answers **402** with `{ "error", "needs_card": true }` when the client has to add a card first. `GET /company/card` → `{ available, test_mode, card_on_file, card_label, card_deliveries_left }`. `POST /company/card` → `{ "url" }`: a card page on the portal that works for 2 hours. Open it in a browser (SFSafariViewController on iPhone); the card is typed into Square's secure form there. When it's saved the page shows a Back to the portal button.
+
+### The card page: GET /card/{token} and POST /card/{token}  (no login)
+Used by `/card?t=...`. GET returns `kind` (`delivery` or `company`), `state`, `mode` (`hold` or `save`), `form` (`application_id`, `location_id`, `environment` for Square's Web Payments SDK) and, for deliveries, `estimate_cents`. POST takes `{ attempt_id, source_id }` where `source_id` is the token from Square's `card.tokenize()` and `attempt_id` is a random id kept for retries of the same click. Answers `{ state, card_label }`; 400 for a declined card, 410 for an expired link, 429 after 5 declines in a day.
+
+### Admin clients
+Client objects have `card_on_file`, `card_label` and `card_deliveries_left`. `PATCH /admin/companies/{id}` takes `card_deliveries_left` (0 to 50) and `remove_card: true`.
+
+## Expenses and receipts (admin only)
+
+Expenses used to live only in the invoice app's iCloud. They now live in the portal. Categories: `Fuel`, `Supplies`, `Meals`, `Maintenance`, `Insurance`, `Phone`, `Other` (any other short name is kept as typed; `Food` becomes `Meals`).
+
+### Expense object
+```json
+{ "id": "uuid", "client_ref": "your id or null", "date": "2026-12-14", "title": "Chevron Troutdale",
+  "category": "Fuel", "amount": 62.5, "notes": null, "source": "app",
+  "receipt": { "name": "Scan-2026-12-14.pdf", "content_type": "application/pdf", "bytes": 48211,
+               "url": "/api/expenses/uuid/receipt" },
+  "created_at": "...", "updated_at": "...", "deleted_at": null }
+```
+`receipt` is `null` when there isn't one.
+
+### GET /expenses
+Query: `from`, `to` (YYYY-MM-DD), `category`, `q` (searches title and notes), `limit` (default 500, max 2000), `offset`. Newest first. Returns `{ expenses, categories, more, next_offset, server_time }`.
+For keeping a copy on the device: `?updated_since=<server_time from the last call>` returns every expense changed since then, oldest change first, **including deleted ones** (with `deleted_at` set) so the app can remove them. Page with `offset` while `more` is true.
+
+### GET /expenses/{id}
+
+### POST /expenses
+```json
+{ "client_ref": "uuid made on the phone", "date": "2026-12-14", "title": "Chevron", "category": "Fuel", "amount": 62.5, "notes": null }
+```
+`201 { expense }`. Sending the same `client_ref` again answers `200 { expense, existing: true }` instead of saving twice, so retries are safe. Amounts are rounded to cents.
+
+### PATCH /expenses/{id}
+Any of `date`, `title`, `category`, `amount`, `notes`. Returns `{ expense }`.
+
+### DELETE /expenses/{id}
+Hides the expense. `POST /expenses/{id}/restore` brings it back (Undo). Deleted expenses and their receipts are removed for good after 30 days.
+
+### PUT /expenses/{id}/receipt
+Either `multipart/form-data` with the file in `file` (and optional `name`), or the raw file as the body with its `Content-Type` and `?name=Scan-2026-12-14.pdf`. JPEG, PNG, HEIC, WebP or PDF, 15 MB max. Replaces any earlier receipt. Returns `{ expense }`.
+
+### GET /expenses/{id}/receipt
+The file, with its content type. Add `?download=1` to get it as an attachment.
+
+### DELETE /expenses/{id}/receipt
+Removes the receipt. Returns `{ expense }`.
+
+### GET /expenses/summary?year=2026
+```json
+{ "year": 2026,
+  "expenses": { "total": 1840.22, "count": 41, "by_category": [{ "category": "Fuel", "count": 20, "total": 1210.5 }] },
+  "income": { "total": 9450, "by_client": [{ "company_id": "...", "name": "Winsupply Portland OR Co.", "total": 9000, "invoices": 4 }] },
+  "profit": 7609.78,
+  "mileage": { "miles": 5120.4, "days": 21 } }
+```
+Income is every paid invoice, counted on the Pacific date it was paid (`paid_amount`, or `total` if none).
+
+### GET /expenses/export.csv?from=&to=&category=
+Tax summary: `Date,Description,Category,Amount,Receipt`, a Total row, then a Mileage section priced with the mileage rates below. Defaults to this year.
+
+## App settings (admin only)
+
+Settings that used to be stored on each device in the invoice app.
+
+### GET /admin/app-settings
+```json
+{ "settings": {
+  "mileage_rates": [{ "start": "2026-01-01", "cents_per_mile": 72.5 }, { "start": "2026-07-01", "cents_per_mile": 76 }],
+  "day_rate": { "daily": 450, "included_miles": 300, "extra_per_mile": 1.5, "setup_fee": 2000 },
+  "setup_fee_adjustment": 0,
+  "business": { "name": "...", "tagline": "...", "owner": "...", "address": "...", "phone": "...", "email": "..." },
+  "categories": ["Fuel", "Supplies", "Meals", "Maintenance", "Insurance", "Phone", "Other"] } }
+```
+`day_rate` is what weekly day rate invoices are built from. `setup_fee_adjustment` is the signed correction that makes the setup fee balance match (setup fee applied = sum of setup fee discount lines on invoices + this).
+
+### PATCH /admin/app-settings
+Send any of `mileage_rates` (the whole list), `day_rate` (any of its fields), `setup_fee_adjustment`. Business details are changed with `PATCH /admin/invoice-settings` as before.
+

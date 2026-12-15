@@ -1,4 +1,5 @@
 import Foundation
+import UIKit
 
 // MARK: - Models
 //
@@ -261,11 +262,13 @@ nonisolated struct Company: Codable, Identifiable, Hashable, Sendable {
     var isArchived: Bool { archived?.value ?? false }
 }
 
+#if ADMIN
 /// GET /admin/companies: the clients plus the cursor for the next `updated_since`.
 nonisolated struct CompaniesPage: Codable, Sendable {
     let companies: [Company]
     let serverTime: String?
 }
+#endif
 
 nonisolated struct CompanyUser: Codable, Identifiable, Hashable, Sendable {
     let id: String
@@ -316,6 +319,7 @@ nonisolated struct InviteCreated: Codable, Sendable {
     let link: String
 }
 
+#if ADMIN
 /// Someone asking for portal access (from the website or the portal's Request access form).
 nonisolated struct InviteRequest: Codable, Identifiable, Hashable, Sendable {
     let id: String
@@ -354,6 +358,7 @@ nonisolated struct InviteApproval: Codable, Sendable {
 }
 
 nonisolated struct InviteRequestsEnvelope: Codable, Sendable { let requests: [InviteRequest] }
+#endif
 
 nonisolated struct InviteCheck: Codable, Sendable {
     let code: String?
@@ -374,6 +379,7 @@ nonisolated struct MessageResponse: Codable, Sendable {
     let message: String?
 }
 
+#if ADMIN
 nonisolated enum InvoiceStatus: String, Sendable {
     case draft, sent, paid, void, unknown
 }
@@ -453,6 +459,43 @@ nonisolated struct BackupList: Codable, Sendable {
     let keepDays: Int?
 }
 
+/// One device approved to log in to the admin account (GET /me/trusted-devices).
+nonisolated struct TrustedDevice: Codable, Identifiable, Hashable, Sendable {
+    let id: String
+    let name: String?
+    let approvedAt: String?
+    let lastSeenAt: String?
+    let lastIp: String?
+    let thisDevice: FlexBool?
+
+    var isThisDevice: Bool { thisDevice?.value ?? false }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, name, approvedAt, lastSeenAt, lastIp, thisDevice
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        // The id may come as a number (SQLite row id) or a string.
+        if let text = try? c.decode(String.self, forKey: .id) {
+            id = text
+        } else {
+            id = String(try c.decode(Int.self, forKey: .id))
+        }
+        name = try c.decodeIfPresent(String.self, forKey: .name)
+        approvedAt = try c.decodeIfPresent(String.self, forKey: .approvedAt)
+        lastSeenAt = try c.decodeIfPresent(String.self, forKey: .lastSeenAt)
+        lastIp = try c.decodeIfPresent(String.self, forKey: .lastIp)
+        thisDevice = try c.decodeIfPresent(FlexBool.self, forKey: .thisDevice)
+    }
+}
+
+nonisolated struct TrustedDevicesResponse: Codable, Sendable {
+    let approvalOn: FlexBool?
+    let devices: [TrustedDevice]?
+}
+#endif
+
 // MARK: Rates
 
 nonisolated struct LoadPrices: Codable, Sendable {
@@ -530,18 +573,26 @@ private nonisolated struct DeliveriesEnvelope: Codable, Sendable { let deliverie
 private nonisolated struct DeliveryEnvelope: Codable, Sendable { let delivery: Delivery }
 private nonisolated struct RatesEnvelope: Codable, Sendable { let rates: Rates }
 private nonisolated struct CompanyEnvelope: Codable, Sendable { let company: Company }
+#if ADMIN
 private nonisolated struct UsersEnvelope: Codable, Sendable { let users: [CompanyUser] }
-private nonisolated struct InvitesEnvelope: Codable, Sendable { let invites: [Invite] }
 private nonisolated struct InvoicesEnvelope: Codable, Sendable { let invoices: [Invoice] }
 private nonisolated struct InvoiceEnvelope: Codable, Sendable { let invoice: Invoice }
+#endif
+private nonisolated struct InvitesEnvelope: Codable, Sendable { let invites: [Invite] }
 private nonisolated struct ErrorEnvelope: Codable, Sendable { let error: String? }
-/// The 401 body from POST /auth/login when the account has two step login turned on.
-private nonisolated struct LoginErrorEnvelope: Codable, Sendable { let needsCode: FlexBool? }
+/// The 401 body from POST /auth/login when the account has two step login turned on, and the
+/// 403 / 429 body when this device still needs Brandon's approval for the admin account.
+private nonisolated struct LoginErrorEnvelope: Codable, Sendable {
+    let needsCode: FlexBool?
+    let needsApproval: FlexBool?
+}
+#if ADMIN
 /// The 409 body from POST /admin/companies when the client looks like one that already exists.
 private nonisolated struct DuplicateEnvelope: Codable, Sendable {
     let duplicate: FlexBool?
     let matches: [Company]?
 }
+#endif
 private nonisolated struct Empty: Codable, Sendable {}
 
 // MARK: - Errors
@@ -553,16 +604,24 @@ enum APIError: LocalizedError {
     case unauthorized(String)
     case network(String)
     case decoding(String)
+    #if ADMIN
     /// 409 from POST /admin/companies: a client like this already exists. Nothing was saved.
     case duplicate(message: String, matches: [Company])
+    #endif
     /// 401 from POST /auth/login with `needs_code: true`: send the login again with a login code.
     case needsCode(String)
+    /// 403 from POST /auth/login with `needs_approval: true`: this device isn't approved for the
+    /// admin account yet. Brandon was emailed a link; the same login can be sent again after he approves.
+    case needsApproval(String)
 
     var status: Int? {
         switch self {
         case .server(let status, _): status
         case .unauthorized, .needsCode: 401
+        case .needsApproval: 403
+        #if ADMIN
         case .duplicate: 409
+        #endif
         default: nil
         }
     }
@@ -576,8 +635,12 @@ enum APIError: LocalizedError {
     var errorDescription: String? {
         switch self {
         case .server(_, let message), .unauthorized(let message), .network(let message), .decoding(let message),
-             .duplicate(let message, _), .needsCode(let message):
+             .needsCode(let message), .needsApproval(let message):
             message
+        #if ADMIN
+        case .duplicate(let message, _):
+            message
+        #endif
         }
     }
 }
@@ -680,10 +743,12 @@ final class APIClient {
             }
             if !(200..<300).contains(status) {
                 let message = (try? decoder.decode(ErrorEnvelope.self, from: data))?.error ?? "Error \(status)"
+                #if ADMIN
                 if status == 409, let dup = try? decoder.decode(DuplicateEnvelope.self, from: data),
                    dup.duplicate?.value == true {
                     throw APIError.duplicate(message: message, matches: dup.matches ?? [])
                 }
+                #endif
                 throw APIError.server(status: status, message: message)
             }
             return (data, response)
@@ -739,11 +804,19 @@ final class APIClient {
                 let text = (try? decoder.decode(ErrorEnvelope.self, from: data))?.error
                 throw APIError.needsCode(text ?? "That code didn't work. Check it and try again.")
             }
+            if http.statusCode == 403,
+               (try? decoder.decode(LoginErrorEnvelope.self, from: data))?.needsApproval?.value == true {
+                // Admin device approval: the login was right but this device isn't approved yet.
+                // (A 429 with needs_approval stays a plain server error so its text is shown as is.)
+                throw APIError.needsApproval(message)
+            }
+            #if ADMIN
             if http.statusCode == 409,
                let dup = try? decoder.decode(DuplicateEnvelope.self, from: data),
                dup.duplicate?.value == true {
                 throw APIError.duplicate(message: message, matches: dup.matches ?? [])
             }
+            #endif
             throw APIError.server(status: http.statusCode, message: message)
         }
         return (data, http)
@@ -798,8 +871,16 @@ final class APIClient {
 
     /// Pass `code` (an authenticator code or a backup code) on the second try when the first answered
     /// `needs_code`. A 429 (too many tries) comes back as `APIError.server` and is never retried.
+    /// Every login carries this phone's device id and name, so the server can tell whether the device
+    /// is approved for the admin account (customer logins are never affected).
     func login(email: String, password: String, code: String? = nil) async throws -> AuthResponse {
-        var body: JSONBody = ["email": email, "password": password, "client": "app"]
+        var body: JSONBody = [
+            "email": email,
+            "password": password,
+            "client": "app",
+            "device_id": KeychainStore.deviceID(),
+            "device_name": UIDevice.current.name,
+        ]
         if let code { body["code"] = code }
         return try await send("POST", "/auth/login", body: body, authorized: false)
     }
@@ -810,6 +891,22 @@ final class APIClient {
 
     func logout() async throws {
         _ = try await data("POST", "/auth/logout")
+    }
+
+    /// POST /auth/logout for a token that was never saved (the customer build turning away an admin
+    /// login). Best effort: errors are ignored and nothing is stored.
+    func logout(token: String) async {
+        #if DEBUG
+        if DemoMode.isOn { return }
+        #endif
+        guard let url = url(for: "/auth/logout") else { return }
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        request.httpBody = Data("{}".utf8)
+        _ = try? await session.data(for: request)
     }
 
     func forgotPassword(email: String) async throws -> MessageResponse {
@@ -920,6 +1017,19 @@ final class APIClient {
 
     func companyResetLink(userId: String) async throws -> ResetLink {
         try await send("POST", "/company/users/\(userId)/reset-link")
+    }
+
+    #if ADMIN
+    // MARK: Admin: approved devices
+
+    func trustedDevices() async throws -> TrustedDevicesResponse {
+        try await send("GET", "/me/trusted-devices")
+    }
+
+    /// Removes an approved device and logs it out. Its next login needs a new approval.
+    func removeTrustedDevice(id: String) async throws {
+        let encoded = id.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? id
+        _ = try await data("DELETE", "/me/trusted-devices/\(encoded)")
     }
 
     // MARK: Admin: customers, people, invites
@@ -1048,4 +1158,5 @@ final class APIClient {
     func exportEverything() async throws -> URL {
         try await downloadFile("/admin/export", fallbackName: "contractorology-portal-backup.json")
     }
+    #endif
 }

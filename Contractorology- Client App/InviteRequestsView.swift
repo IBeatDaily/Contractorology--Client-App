@@ -1,3 +1,6 @@
+#if ADMIN
+// Admin build only (the "Contractorology Admin" scheme). Not compiled into the customer app.
+
 import SwiftUI
 import UIKit
 
@@ -295,3 +298,4 @@ struct ApproveInviteRequestSheet: View {
         }
     }
 }
+#endif

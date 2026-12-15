@@ -9,24 +9,33 @@ import Foundation
 enum DemoMode {
     static var isOn: Bool { UserDefaults.standard.bool(forKey: "DemoMode") }
     static var screen: String { UserDefaults.standard.string(forKey: "DemoScreen") ?? "deliveries" }
+    #if ADMIN
     static var isAdmin: Bool { screen == "admin" }
 
     static var user: User { isAdmin ? adminUser : customerUser }
+    #else
+    /// The customer build has no admin side, so the `admin` screen is not available there.
+    static var user: User { customerUser }
+    #endif
 
     private static let customerUser = User(id: "u1", name: "Dana Ruiz", email: "dana@cascadesupply.example",
                                            phone: "(503) 555-0142", role: "customer_admin",
                                            companyId: "c1", companyName: "Cascade Supply Co.")
+    #if ADMIN
     private static let adminUser = User(id: "a1", name: "Demo Admin", email: "admin@example.com", phone: nil,
                                         role: "admin", companyId: nil, companyName: nil)
+    #endif
 
     // MARK: Fake server
 
     /// Returns the response body and status code, or nil for "not available in screenshot mode".
     static func response(method: String, path: String, query: [String: String?], body: JSONBody?) -> (Data, Int)? {
+        #if ADMIN
         if isAdmin, let admin = adminResponse(method: method, path: path, query: query, body: body ?? [:]) {
             guard let data = try? JSONSerialization.data(withJSONObject: admin.object) else { return nil }
             return (data, admin.status)
         }
+        #endif
         guard let data = response(method: method, path: path, query: query) else { return nil }
         return (data, 200)
     }
@@ -169,6 +178,7 @@ enum DemoMode {
          "link": "https://portal.contractorology.co/#/signup?code=K7RM2QXA"],
     ]
 
+    #if ADMIN
     // MARK: Admin sample data (screen "admin")
 
     private static let now = "2026-12-13T16:00:00.000Z"
@@ -342,6 +352,8 @@ enum DemoMode {
             return nil
         }
     }
+
+    #endif
 
     /// Same numbers as the server's rate sheet.
     private static let rates: [String: Any] = [

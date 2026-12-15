@@ -17,10 +17,15 @@ final class AppSession {
     var signedOutNotice: String?
 
     let api = APIClient.shared
+    #if ADMIN
     /// Admin only: the cached shared client list used by every customer picker.
     let clients = ClientStore(api: APIClient.shared)
     /// Admin only: new invite requests (Customers tab section and badge).
     let inviteRequests = InviteRequestStore(api: APIClient.shared)
+    #else
+    /// Shown on the login screen when the admin account logs in to the customer app.
+    static let adminNotAllowedNotice = "This app is for Contractorology customers. Brandon uses the admin build."
+    #endif
 
     init() {
         api.onUnauthorized = { [weak self] in
@@ -53,6 +58,17 @@ final class AppSession {
         phase = .launching
         do {
             let user = try await api.me()
+            #if !ADMIN
+            if user.roleKind == .admin {
+                // A saved admin login (for example from the admin build, which shares this Keychain):
+                // end that session on the server and forget it.
+                let token = api.token
+                signOutLocally()
+                if let token { await api.logout(token: token) }
+                signedOutNotice = Self.adminNotAllowedNotice
+                return
+            }
+            #endif
             phase = .loggedIn(user)
         } catch let error as APIError where error.status == 401 {
             phase = .loggedOut
@@ -62,6 +78,17 @@ final class AppSession {
     }
 
     func didAuthenticate(_ response: AuthResponse) {
+        #if !ADMIN
+        if response.user.roleKind == .admin {
+            // The customer app never keeps the admin login: the token is never saved, the session
+            // is ended on the server, and the login screen explains why.
+            signedOutNotice = Self.adminNotAllowedNotice
+            phase = .loggedOut
+            let token = response.token
+            Task { await api.logout(token: token) }
+            return
+        }
+        #endif
         api.setToken(response.token)
         signedOutNotice = nil
         phase = .loggedIn(response.user)
@@ -87,8 +114,10 @@ final class AppSession {
     /// never sees it: cached clients, invite requests, photos, downloaded PDFs and exports, and
     /// the remembered pickup.
     private func clearLocalData() {
+        #if ADMIN
         clients.clear()
         inviteRequests.clear()
+        #endif
         ImageLoader.shared.clear()
         APIClient.clearDownloads()
         RememberedPickup.clear()

@@ -17,6 +17,10 @@ struct LoginView: View {
     @State private var usingBackupCode = false
     @State private var isWorking = false
     @State private var errorMessage: String?
+    /// Admin device approval: the server's text after a 403 with `needs_approval: true`.
+    @State private var approvalMessage: String?
+    /// The email and password that got the approval answer, so Try again resends exactly that login.
+    @State private var pendingApproval: (email: String, password: String)?
     @State private var showForgot = false
     @State private var showInvite = false
     @State private var showRequestAccess = false
@@ -99,6 +103,27 @@ struct LoginView: View {
                             }
                         }
 
+                        if let approvalMessage {
+                            VStack(alignment: .leading, spacing: 12) {
+                                Label(approvalMessage, systemImage: "lock.iphone")
+                                    .font(.subheadline)
+                                    .foregroundStyle(.white)
+                                    .fixedSize(horizontal: false, vertical: true)
+                                Button {
+                                    Task { await retryApproval() }
+                                } label: {
+                                    HStack {
+                                        if isWorking { ProgressView().tint(Brand.navy) }
+                                        Text("Try again")
+                                    }
+                                }
+                                .buttonStyle(LimeButtonStyle())
+                                .disabled(isWorking)
+                            }
+                            .padding(14)
+                            .background(RoundedRectangle(cornerRadius: 12).strokeBorder(Brand.lime, lineWidth: 1.5))
+                        }
+
                         Button {
                             Task { await logIn() }
                         } label: {
@@ -151,6 +176,8 @@ struct LoginView: View {
                 code = ""
                 usingBackupCode = false
             }
+            approvalMessage = nil
+            pendingApproval = nil
         }
         .errorAlert($errorMessage)
         .sheet(isPresented: $showForgot) {
@@ -170,13 +197,16 @@ struct LoginView: View {
         guard canSubmit else { return }
         isWorking = true
         defer { isWorking = false }
+        let sentEmail = email.trimmingCharacters(in: .whitespacesAndNewlines)
         do {
             let response = try await session.api.login(
-                email: email.trimmingCharacters(in: .whitespacesAndNewlines),
+                email: sentEmail,
                 password: password,
                 code: needsCode ? trimmedCode : nil
             )
             session.didAuthenticate(response)
+        } catch APIError.needsApproval(let message) {
+            showApproval(message, email: sentEmail, password: password)
         } catch APIError.needsCode(let message) {
             if needsCode {
                 // The code was wrong or used up: show the server's text and let them try again.
@@ -190,6 +220,43 @@ struct LoginView: View {
         } catch {
             // 401 without needs_code (wrong email or password), 429 (too many tries) and everything
             // else show the server's text as is. Nothing is retried automatically.
+            errorMessage = userMessage(for: error)
+        }
+    }
+
+    /// The password (and code) were right but this device isn't approved for the admin account yet.
+    /// The code isn't needed again, so the code field goes away.
+    private func showApproval(_ message: String, email: String, password: String) {
+        approvalMessage = message
+        pendingApproval = (email, password)
+        needsCode = false
+        code = ""
+        usingBackupCode = false
+        focus = nil
+    }
+
+    /// Try again: the same email and password, without the code, after Brandon taps Approve.
+    private func retryApproval() async {
+        guard let pendingApproval, !isWorking else { return }
+        isWorking = true
+        defer { isWorking = false }
+        do {
+            let response = try await session.api.login(email: pendingApproval.email, password: pendingApproval.password)
+            approvalMessage = nil
+            self.pendingApproval = nil
+            session.didAuthenticate(response)
+        } catch APIError.needsApproval(let message) {
+            // Still waiting for approval: show the server's latest text.
+            approvalMessage = message
+        } catch APIError.needsCode {
+            // The server wants the code again after all: go back to the code field.
+            approvalMessage = nil
+            self.pendingApproval = nil
+            needsCode = true
+            focus = .code
+        } catch {
+            // 429 with needs_approval (too many new device requests), a changed password and
+            // everything else: show the server's text.
             errorMessage = userMessage(for: error)
         }
     }
