@@ -161,6 +161,8 @@ final class AppSession {
         ExpenseStore.shared.clear()
         FinanceSettingsStore.shared.clear()
         OfflineCache.clearFinance()
+        DeviceApprovalCenter.shared.clear()
+        AdminNoticeRouter.shared.clear()
         #endif
     }
 

@@ -76,6 +76,22 @@ struct CustomersView: View {
         .sheet(item: $approving) { request in
             ApproveInviteRequestSheet(request: request)
         }
+        // A tapped invite request notification: open its approve sheet.
+        .task(id: AdminNoticeRouter.shared.openInviteRequestID) {
+            let router = AdminNoticeRouter.shared
+            guard let id = router.openInviteRequestID else { return }
+            router.openInviteRequestID = nil
+            if let request = requestStore.requests.first(where: { $0.id == id }) {
+                approving = request
+            }
+        }
+        // The note from a tapped notification goes away on its own.
+        .task(id: AdminNoticeRouter.shared.customersNotice) {
+            guard AdminNoticeRouter.shared.customersNotice != nil else { return }
+            try? await Task.sleep(for: .seconds(8))
+            guard !Task.isCancelled else { return }
+            withAnimation { AdminNoticeRouter.shared.customersNotice = nil }
+        }
         .confirmationDialog(
             "Dismiss the request from \(dismissCandidate?.name ?? "this person")?",
             isPresented: Binding(get: { dismissCandidate != nil }, set: { if !$0 { dismissCandidate = nil } }),
@@ -101,6 +117,16 @@ struct CustomersView: View {
     private func list(all: [Company]) -> some View {
         let results = store.matching(search)
         return List {
+            if let notice = AdminNoticeRouter.shared.customersNotice {
+                Section {
+                    Label(notice, systemImage: "exclamationmark.circle")
+                        .font(.footnote.weight(.semibold))
+                        .foregroundStyle(Brand.danger)
+                        .onTapGesture { AdminNoticeRouter.shared.customersNotice = nil }
+                }
+                .brandRow()
+            }
+
             if !requestStore.requests.isEmpty {
                 Section {
                     ForEach(requestStore.requests) { request in
@@ -260,6 +286,8 @@ struct CustomersView: View {
 
 struct CustomerDetailView: View {
     let company: Company
+    /// Opened from a tapped team notification: scroll to People once loaded.
+    var scrollToPeople = false
 
     @Environment(AppSession.self) private var session
     @Environment(\.dismiss) private var dismiss
@@ -285,8 +313,28 @@ struct CustomerDetailView: View {
     @State private var share: ShareItem?
     @State private var removeCandidate: CompanyUser?
     @State private var showNewDelivery = false
+    /// Invite links for this customer not used yet.
+    @State private var invites: [CompanyPendingInvite]?
+    @State private var cancelCandidate: CompanyPendingInvite?
+    @State private var resetLinkItem: ResetLinkItem?
+    @State private var didScrollToPeople = false
 
     var body: some View {
+        ScrollViewReader { proxy in
+            content
+                .task(id: users == nil) {
+                    // Opened from a team notification: show People once the list has loaded.
+                    guard scrollToPeople, !didScrollToPeople, let users else { return }
+                    didScrollToPeople = true
+                    try? await Task.sleep(for: .milliseconds(300))
+                    withAnimation {
+                        proxy.scrollTo(hasNoLogins ? "people-empty" : (users.first?.id ?? "people-empty"), anchor: .top)
+                    }
+                }
+        }
+    }
+
+    private var content: some View {
         List {
             Section("Customer") {
                 TextField("Name", text: $name)
@@ -346,6 +394,7 @@ struct CustomerDetailView: View {
                 if hasNoLogins {
                     Text("No portal logins yet.")
                         .foregroundStyle(Brand.secondaryText)
+                        .id("people-empty")
                     Button {
                         Task { await invite() }
                     } label: {
@@ -358,7 +407,7 @@ struct CustomerDetailView: View {
                 }
                 if let users {
                     ForEach(users) { user in
-                        PersonRow(user: user)
+                        AdminPersonRow(user: user)
                             .swipeActions(edge: .trailing, allowsFullSwipe: false) {
                                 if user.isActive {
                                     Button("Remove", role: .destructive) { removeCandidate = user }
@@ -387,6 +436,39 @@ struct CustomerDetailView: View {
                 Text("Swipe left on someone to send a reset link, remove, or restore them. People who deleted their own account can't be restored.")
             }
             .brandRow()
+
+            if let invites, !invites.isEmpty {
+                Section {
+                    ForEach(invites) { invite in
+                        CompanyPendingInviteRow(invite: invite)
+                            .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+                                Button("Cancel", role: .destructive) { cancelCandidate = invite }
+                                if let link = invite.link {
+                                    Button("Share") { share = ShareItem(TeamView.inviteMessage(link)) }
+                                        .tint(Brand.limeDark)
+                                    Button("Copy link") { UIPasteboard.general.string = link }
+                                        .tint(Brand.steel)
+                                }
+                            }
+                            .contextMenu {
+                                if let link = invite.link {
+                                    Button("Copy link", systemImage: "doc.on.doc") { UIPasteboard.general.string = link }
+                                    Button("Share", systemImage: "square.and.arrow.up") {
+                                        share = ShareItem(TeamView.inviteMessage(link))
+                                    }
+                                }
+                                Button("Cancel invite", systemImage: "xmark.circle", role: .destructive) {
+                                    cancelCandidate = invite
+                                }
+                            }
+                    }
+                } header: {
+                    Text("Invites not used yet")
+                } footer: {
+                    Text("Swipe left on an invite to copy or share its link, or cancel it.")
+                }
+                .brandRow()
+            }
 
             if let sectionError {
                 Section {
@@ -458,6 +540,20 @@ struct CustomerDetailView: View {
         } message: {
             Text("They'll be hidden from your pickers. Nothing is deleted.")
         }
+        .confirmationDialog(
+            "Cancel this invite?",
+            isPresented: Binding(get: { cancelCandidate != nil }, set: { if !$0 { cancelCandidate = nil } }),
+            titleVisibility: .visible,
+            presenting: cancelCandidate
+        ) { invite in
+            Button("Cancel invite", role: .destructive) { Task { await cancelInvite(invite) } }
+            Button("Keep it", role: .cancel) {}
+        } message: { invite in
+            Text("The link for \(invite.note?.nilIfBlank ?? "this invite") will stop working.")
+        }
+        .sheet(item: $resetLinkItem) { item in
+            ResetLinkSheet(name: item.name, link: item.link)
+        }
         .sheet(isPresented: $showNewDelivery, onDismiss: { Task { await loadRelated() } }) {
             NavigationStack {
                 DeliveryFormView(mode: .adminCreate, presetCompanyId: company.id)
@@ -480,9 +576,11 @@ struct CustomerDetailView: View {
     private func loadRelated() async {
         do {
             async let deliveriesRequest = session.api.deliveries(status: "all", companyId: company.id, limit: 50)
-            async let usersRequest = session.api.adminCompanyUsers(companyId: company.id)
+            async let peopleRequest = session.api.adminCompanyPeople(companyId: company.id)
             deliveries = try await deliveriesRequest
-            users = try await usersRequest
+            let people = try await peopleRequest
+            users = people.users ?? []
+            invites = people.invites ?? []
             sectionError = nil
         } catch {
             if let message = userMessage(for: error) { sectionError = message }
@@ -547,7 +645,24 @@ struct CustomerDetailView: View {
     private func resetLink(_ user: CompanyUser) async {
         do {
             let link = try await session.api.adminResetLink(userId: user.id)
-            share = ShareItem("Here's a link to set your Contractorology password (good for \(link.hours ?? 24) hours): \(link.link)")
+            resetLinkItem = ResetLinkItem(name: user.name?.nilIfBlank ?? "them", link: link)
+        } catch {
+            errorMessage = userMessage(for: error)
+        }
+    }
+
+    private func reloadPeople() async throws {
+        let people = try await session.api.adminCompanyPeople(companyId: company.id)
+        users = people.users ?? []
+        invites = people.invites ?? []
+    }
+
+    private func cancelInvite(_ invite: CompanyPendingInvite) async {
+        do {
+            try await session.api.deleteAdminInvite(code: invite.code)
+            invites?.removeAll { $0.code == invite.code }
+        } catch let error as APIError where error.isOffline {
+            errorMessage = "You need signal to cancel an invite."
         } catch {
             errorMessage = userMessage(for: error)
         }
@@ -556,7 +671,7 @@ struct CustomerDetailView: View {
     private func remove(_ user: CompanyUser) async {
         do {
             try await session.api.adminRemoveUser(id: user.id)
-            users = try await session.api.adminCompanyUsers(companyId: company.id)
+            try await reloadPeople()
         } catch {
             errorMessage = userMessage(for: error)
         }
@@ -565,7 +680,7 @@ struct CustomerDetailView: View {
     private func restore(_ user: CompanyUser) async {
         do {
             try await session.api.adminRestoreUser(id: user.id)
-            users = try await session.api.adminCompanyUsers(companyId: company.id)
+            try await reloadPeople()
         } catch {
             errorMessage = userMessage(for: error)
         }

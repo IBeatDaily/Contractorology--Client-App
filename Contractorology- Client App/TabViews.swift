@@ -13,6 +13,8 @@ struct InvoiceRoute: Hashable {
 
 struct CompanyRoute: Hashable {
     let company: Company
+    /// Opened from a tapped team notification: scroll to People.
+    var scrollToPeople = false
 }
 #endif
 
@@ -36,7 +38,7 @@ extension View {
                 InvoiceDetailView(invoiceId: route.id)
             }
             .navigationDestination(for: CompanyRoute.self) { route in
-                CustomerDetailView(company: route.company)
+                CustomerDetailView(company: route.company, scrollToPeople: route.scrollToPeople)
             }
             #endif
     }
@@ -119,6 +121,8 @@ struct AdminTabView: View {
     @State private var tab: Tab = .deliveries
     /// The Deliveries stack, so a tapped notification can open its delivery.
     @State private var deliveriesPath = NavigationPath()
+    /// The Customers stack, so a tapped team notification can open that customer.
+    @State private var customersPath = NavigationPath()
     /// The jobs list, shared with every delivery screen so changes show in the list right away.
     @State private var jobs = JobsListModel()
 
@@ -127,9 +131,22 @@ struct AdminTabView: View {
         .environment(jobs)
         // Keep the cached client list and invite requests fresh: on launch and whenever the app
         // comes back to the foreground.
-        .task { await refreshShared() }
+        .task {
+            DeviceApprovalCenter.shared.check()
+            await refreshShared()
+        }
+        // A tapped team or invite request notification, once the client list has loaded (or failed to).
+        .task(id: CustomersTapKey(tapID: PushManager.shared.pendingTap?.id,
+                                  isReady: session.clients.hasLoaded || session.clients.refreshError != nil)) {
+            await openCustomersTap()
+        }
+        .sheet(isPresented: Bindable(DeviceApprovalCenter.shared).isSheetShowing) {
+            DeviceApprovalSheet()
+        }
         .onChange(of: scenePhase) { _, phase in
             if phase == .active {
+                // A login on a new device may be waiting for approval.
+                DeviceApprovalCenter.shared.check()
                 Task { await refreshShared() }
                 // Send waiting changes and re-read the notification permission (it may have changed).
                 Outbox.shared.resume()
@@ -213,6 +230,7 @@ struct AdminTabView: View {
 
     /// A tapped notification (or the Deliveries list) asks for the Deliveries section.
     private func showDeliveries() { macSection = .deliveries }
+    private func showCustomers() { macSection = .customers }
     #else
     private var layout: some View {
         TabView(selection: $tab) {
@@ -244,6 +262,7 @@ struct AdminTabView: View {
     }
 
     private func showDeliveries() { tab = .deliveries }
+    private func showCustomers() { tab = .customers }
     #endif
 
     private var deliveriesStack: some View {
@@ -260,9 +279,60 @@ struct AdminTabView: View {
     }
 
     private var customersStack: some View {
-        NavigationStack {
+        NavigationStack(path: $customersPath) {
             CustomersView()
                 .appDestinations(isAdmin: true)
+        }
+    }
+
+    // MARK: Team and invite request notifications
+
+    private struct CustomersTapKey: Equatable {
+        let tapID: UUID?
+        let isReady: Bool
+    }
+
+    /// A tapped `team` push opens that customer scrolled to People; an `invite_request` push opens the
+    /// Customers list with the request's approve sheet. Either falls back to the Customers list with a note.
+    private func openCustomersTap() async {
+        let push = PushManager.shared
+        guard let tap = push.pendingTap else { return }
+        let router = AdminNoticeRouter.shared
+        switch tap.target {
+        case .team(let companyID):
+            guard session.clients.hasLoaded || session.clients.refreshError != nil else { return }
+            var company = session.clients.client(id: companyID)
+            if company == nil, let companyID {
+                company = try? await session.api.adminCompany(id: companyID)
+                guard !Task.isCancelled, push.pendingTap?.id == tap.id else { return }
+            }
+            push.pendingTap = nil
+            showCustomers()
+            if let company {
+                customersPath = NavigationPath([CompanyRoute(company: company, scrollToPeople: true)])
+            } else {
+                customersPath = NavigationPath()
+                router.customersNotice = "Couldn't open that customer. They may have been removed, or there's no signal."
+            }
+
+        case .inviteRequest(let requestID):
+            guard session.clients.hasLoaded || session.clients.refreshError != nil else { return }
+            await session.inviteRequests.refresh()
+            guard !Task.isCancelled, push.pendingTap?.id == tap.id else { return }
+            push.pendingTap = nil
+            showCustomers()
+            customersPath = NavigationPath()
+            if let requestID, session.inviteRequests.requests.contains(where: { $0.id == requestID }) {
+                router.openInviteRequestID = requestID
+            } else if session.inviteRequests.loadError != nil {
+                router.customersNotice = "Couldn't load that request. There may be no signal."
+            } else {
+                router.customersNotice = "That request was already handled."
+            }
+
+        case .delivery, .deliveriesList:
+            // The Deliveries list opens these.
+            return
         }
     }
 

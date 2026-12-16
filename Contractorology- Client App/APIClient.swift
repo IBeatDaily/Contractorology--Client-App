@@ -281,6 +281,10 @@ nonisolated struct CompanyUser: Codable, Identifiable, Hashable, Sendable {
     let active: FlexBool?
     let createdAt: String?
     let lastLoginAt: String?
+    #if ADMIN
+    /// GET /admin/companies/{id}/users: "You" when Brandon made the invite, the owner's name when they did.
+    var invitedByName: String? = nil
+    #endif
 
     var isActive: Bool { active?.value ?? true }
 
@@ -360,6 +364,25 @@ nonisolated struct InviteApproval: Codable, Sendable {
 }
 
 nonisolated struct InviteRequestsEnvelope: Codable, Sendable { let requests: [InviteRequest] }
+
+/// One of a customer's invite links not used yet (GET /admin/companies/{id}/users).
+nonisolated struct CompanyPendingInvite: Codable, Identifiable, Hashable, Sendable {
+    let code: String
+    let role: String?
+    let note: String?
+    let createdAt: String?
+    let expiresAt: String?
+    let createdByName: String?
+    let link: String?
+
+    var id: String { code }
+}
+
+/// GET /admin/companies/{id}/users: the customer's people and their invite links not used yet.
+nonisolated struct CompanyPeople: Codable, Sendable {
+    let users: [CompanyUser]?
+    let invites: [CompanyPendingInvite]?
+}
 #endif
 
 nonisolated struct InviteCheck: Codable, Sendable {
@@ -512,6 +535,48 @@ nonisolated struct TrustedDevicesResponse: Codable, Sendable {
     let approvalOn: FlexBool?
     let devices: [TrustedDevice]?
 }
+
+/// A login on a new device waiting for approval (GET /me/device-approvals).
+nonisolated struct DeviceApproval: Codable, Identifiable, Hashable, Sendable {
+    let id: String
+    let deviceName: String?
+    let place: String?
+    let ip: String?
+    let createdAt: String?
+    let expiresAt: String?
+
+    private enum CodingKeys: String, CodingKey {
+        case id, deviceName, place, ip, createdAt, expiresAt
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        // The id may come as a number or a string.
+        if let text = try? c.decode(String.self, forKey: .id) {
+            id = text
+        } else {
+            id = String(try c.decode(Int.self, forKey: .id))
+        }
+        deviceName = try c.decodeIfPresent(String.self, forKey: .deviceName)
+        place = try c.decodeIfPresent(String.self, forKey: .place)
+        ip = try c.decodeIfPresent(String.self, forKey: .ip)
+        createdAt = try c.decodeIfPresent(String.self, forKey: .createdAt)
+        expiresAt = try c.decodeIfPresent(String.self, forKey: .expiresAt)
+    }
+}
+
+nonisolated struct DeviceApprovalsResponse: Codable, Sendable {
+    let approvals: [DeviceApproval]?
+    /// Only a login on an already approved device can answer.
+    let canApprove: FlexBool?
+}
+
+/// POST /me/device-approvals/{id}/approve or /deny.
+nonisolated struct DeviceApprovalAnswer: Codable, Sendable {
+    let ok: FlexBool?
+    let approved: FlexBool?
+    let message: String?
+}
 #endif
 
 // MARK: Rates
@@ -592,7 +657,6 @@ private nonisolated struct DeliveryEnvelope: Codable, Sendable { let delivery: D
 private nonisolated struct RatesEnvelope: Codable, Sendable { let rates: Rates }
 private nonisolated struct CompanyEnvelope: Codable, Sendable { let company: Company }
 #if ADMIN
-private nonisolated struct UsersEnvelope: Codable, Sendable { let users: [CompanyUser] }
 private nonisolated struct InvoicesEnvelope: Codable, Sendable { let invoices: [Invoice] }
 private nonisolated struct InvoiceEnvelope: Codable, Sendable { let invoice: Invoice }
 #endif
@@ -1056,6 +1120,18 @@ final class APIClient {
         _ = try await data("DELETE", "/me/trusted-devices/\(encoded)")
     }
 
+    // MARK: Admin: approving new device logins (never queued; needs a connection)
+
+    func deviceApprovals() async throws -> DeviceApprovalsResponse {
+        try await send("GET", "/me/device-approvals")
+    }
+
+    /// Approves (`approve: true`) or denies a waiting login. Returns the server's answer.
+    func answerDeviceApproval(id: String, approve: Bool) async throws -> DeviceApprovalAnswer {
+        let encoded = id.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? id
+        return try await send("POST", "/me/device-approvals/\(encoded)/\(approve ? "approve" : "deny")")
+    }
+
     // MARK: Admin: customers, people, invites
 
     /// The shared client list. With `updatedSince`, only clients changed since then (archived ones included).
@@ -1079,8 +1155,8 @@ final class APIClient {
         try await send("POST", "/admin/companies", body: body, as: CompanyEnvelope.self).company
     }
 
-    func adminCompanyUsers(companyId: String) async throws -> [CompanyUser] {
-        try await send("GET", "/admin/companies/\(companyId)/users", as: UsersEnvelope.self).users
+    func adminCompanyPeople(companyId: String) async throws -> CompanyPeople {
+        try await send("GET", "/admin/companies/\(companyId)/users")
     }
 
     func adminResetLink(userId: String) async throws -> ResetLink {

@@ -121,6 +121,7 @@ struct ApproveInviteRequestSheet: View {
     @State private var duplicates: DuplicateMatches?
     @State private var result: InviteApproval?
     @State private var copied = false
+    @State private var confirmDismiss = false
 
     private var newClientName: String {
         request.company?.nilIfBlank ?? request.name?.nilIfBlank ?? "from this request"
@@ -218,11 +219,40 @@ struct ApproveInviteRequestSheet: View {
                 }
                 .buttonStyle(LimeButtonStyle())
                 .disabled(working)
+
+                Button("Dismiss request", role: .destructive) { confirmDismiss = true }
+                    .font(.body.weight(.semibold))
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 8)
+                    .disabled(working)
             }
             .listRowBackground(Color.clear)
             .listRowInsets(EdgeInsets())
         }
         .brandListBackground()
+        .confirmationDialog(
+            "Dismiss the request from \(request.name?.nilIfBlank ?? "this person")?",
+            isPresented: $confirmDismiss,
+            titleVisibility: .visible
+        ) {
+            Button("Dismiss request", role: .destructive) { Task { await dismissRequest() } }
+        } message: {
+            Text("Nothing is sent to them.")
+        }
+    }
+
+    private func dismissRequest() async {
+        working = true
+        defer { working = false }
+        do {
+            try await session.api.dismissInviteRequest(id: request.id)
+            session.inviteRequests.remove(id: request.id)
+            dismiss()
+        } catch let error as APIError where error.isOffline {
+            errorMessage = "You need signal to dismiss a request."
+        } catch {
+            errorMessage = userMessage(for: error)
+        }
     }
 
     @ViewBuilder

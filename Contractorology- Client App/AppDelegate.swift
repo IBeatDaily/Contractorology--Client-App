@@ -15,7 +15,12 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
         // Set early so a tap that launched the app is delivered to us.
         UNUserNotificationCenter.current().delegate = self
         // Buttons on the 6:30 PM "Still working?" reminder.
-        UNUserNotificationCenter.current().setNotificationCategories([LiveDayManager.notificationCategory])
+        // DEVICE_APPROVAL: a login on a new device is waiting for approval.
+        UNUserNotificationCenter.current().setNotificationCategories([
+            LiveDayManager.notificationCategory,
+            UNNotificationCategory(identifier: Self.deviceApprovalCategory, actions: [],
+                                   intentIdentifiers: [], options: []),
+        ])
         // Install the 401 handler now, so a 401 during a background launch (no screen) still signs out.
         // (Require Face ID is started in MyApp.init, before this runs.)
         _ = AppSession.shared
@@ -38,6 +43,13 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
         PushManager.shared.didFailToRegister(error)
     }
 
+    static let deviceApprovalCategory = "DEVICE_APPROVAL"
+
+    /// A push about a login waiting for approval (`type` `device_approval`).
+    nonisolated private static func isDeviceApproval(_ content: UNNotificationContent) -> Bool {
+        content.userInfo["type"] as? String == "device_approval" || content.categoryIdentifier == "DEVICE_APPROVAL"
+    }
+
     // MARK: - UNUserNotificationCenterDelegate
 
     // iOS may call these on a background thread, and (on a cold launch) before any screen exists.
@@ -50,9 +62,15 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
         willPresent notification: UNNotification,
         withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void
     ) {
-        let target = NotificationTarget(userInfo: notification.request.content.userInfo)
-        Task { @MainActor in
-            PushManager.shared.notificationArrived(deliveryID: target.deliveryID)
+        if Self.isDeviceApproval(notification.request.content) {
+            Task { @MainActor in
+                DeviceApprovalCenter.shared.check(fromNotification: true)
+            }
+        } else {
+            let target = NotificationTarget(userInfo: notification.request.content.userInfo)
+            Task { @MainActor in
+                PushManager.shared.notificationArrived(deliveryID: target.deliveryID)
+            }
         }
         completionHandler([.banner, .list, .sound])
     }
@@ -67,7 +85,14 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
         let content = response.notification.request.content
         let action = response.actionIdentifier
 
-        if content.categoryIdentifier == LiveDayManager.reminderCategory {
+        if Self.isDeviceApproval(content) {
+            // Also when the tap opened the app from closed: the sheet shows once the app is on screen.
+            if action != UNNotificationDismissActionIdentifier {
+                Task { @MainActor in
+                    DeviceApprovalCenter.shared.check(fromNotification: true)
+                }
+            }
+        } else if content.categoryIdentifier == LiveDayManager.reminderCategory {
             Task { @MainActor in
                 LiveDayManager.shared.handleReminderAction(action)
             }

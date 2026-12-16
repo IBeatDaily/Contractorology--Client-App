@@ -382,6 +382,10 @@ struct AdminJobsListView: View {
                 onOpenDelivery(nil)
                 withAnimation { tapNotice = "Couldn't open that delivery. It may have been removed, or there's no signal." }
             }
+
+        case .team, .inviteRequest:
+            // Opened by the admin screens (a customer's People, or the invite request), never a delivery.
+            return
         }
     }
 

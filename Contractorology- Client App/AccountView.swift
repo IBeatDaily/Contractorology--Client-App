@@ -260,6 +260,8 @@ struct ApprovedDevicesSection: View {
 
     var body: some View {
         Section {
+            // Logins on new devices waiting for an answer.
+            WaitingDeviceApprovalRows()
             if let devices {
                 if devices.isEmpty {
                     Text("No approved devices yet.")
@@ -294,7 +296,11 @@ struct ApprovedDevicesSection: View {
         }
         .brandRow()
         .disabled(removing)
-        .task { await load() }
+        .task {
+            async let waiting: Void = DeviceApprovalCenter.shared.load()
+            await load()
+            await waiting
+        }
         .confirmationDialog(
             "Remove \(pendingRemoval?.name?.nilIfBlank ?? "this device")?",
             isPresented: Binding(get: { pendingRemoval != nil }, set: { if !$0 { pendingRemoval = nil } }),

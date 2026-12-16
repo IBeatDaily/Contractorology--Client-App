@@ -159,6 +159,10 @@ nonisolated enum NotificationTarget: Equatable, Sendable {
     case delivery(id: String)
     /// No delivery named (for example a portal path like `/#/admin` or `/#/invoices`): the deliveries list.
     case deliveriesList
+    /// `type` `team`: that customer's People (nil if the push named no customer).
+    case team(companyID: String?)
+    /// `type` `invite_request`: that request's approve sheet.
+    case inviteRequest(id: String?)
 
     var deliveryID: String? {
         if case .delivery(let id) = self { id } else { nil }
@@ -167,6 +171,17 @@ nonisolated enum NotificationTarget: Equatable, Sendable {
     /// Reads a notification payload without trusting it: every value is optional and type-checked,
     /// so a missing, null, numeric, or malformed field falls back to the deliveries list instead of crashing.
     init(userInfo: [AnyHashable: Any]) {
+        // Team and invite request pushes never open a delivery.
+        switch userInfo["type"] as? String {
+        case "team":
+            self = .team(companyID: Self.id(userInfo["company_id"]))
+            return
+        case "invite_request":
+            self = .inviteRequest(id: Self.id(userInfo["request_id"]))
+            return
+        default:
+            break
+        }
         if let id = Self.deliveryID(fromPayload: userInfo) {
             self = .delivery(id: id)
         } else if let path = userInfo["path"] as? String, let id = Self.deliveryID(fromPath: path) {
@@ -189,6 +204,15 @@ nonisolated enum NotificationTarget: Equatable, Sendable {
             }
         }
         return nil
+    }
+
+    /// A plain id from a payload value given as text or a number.
+    private static func id(_ value: Any?) -> String? {
+        switch value {
+        case let text as String: validID(text)
+        case let number as NSNumber: validID(number.stringValue)
+        default: nil
+        }
     }
 
     /// A portal delivery link path, `/#/d/{id}`. Any other path names no delivery.

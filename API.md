@@ -51,6 +51,20 @@ Make `device_id` once (for example two UUIDs joined) and keep it in the Keychain
 ```
 Brandon gets an email and a push with a link. Show the `error` text and a **Try again** button that sends the same login again (the code can be left out on that try). After he taps Approve in the email (within 30 minutes), that login goes through and the device is remembered. `429` with `needs_approval` means too many new device requests in an hour. Customer logins are never affected.
 
+**Approving from the app.** The push about a waiting login looks like
+```json
+{ "aps": { "alert": { "title": "Approve a new device for your admin login?", "body": "iPhone 15, Admin app near Portland is trying to log in..." },
+           "category": "DEVICE_APPROVAL", "thread-id": "security" },
+  "type": "device_approval", "approval_id": "uuid", "delivery_id": null }
+```
+When a notification with `type` `device_approval` is tapped (or the app opens), show the waiting request with **Approve** and **This wasn't me**. Only a login on an already approved device can answer (`can_approve`); otherwise show "Use the link in the email".
+
+### GET /me/device-approvals  (admin)
+`{ approvals: [{ id, device_name, place, ip, created_at, expires_at }], can_approve }`. Only requests still waiting (not answered, not expired).
+
+### POST /me/device-approvals/{id}/approve  and  POST /me/device-approvals/{id}/deny  (admin)
+`{ ok, approved, message }`. Show `message`. `403` with `needs_trusted_device` if this login isn't on an approved device, `409` already answered, `410` expired.
+
 ### GET /me/trusted-devices  (admin)
 `{ approval_on, devices: [{ id, name, approved_at, last_seen_at, last_ip, this_device }] }`
 
@@ -533,7 +547,8 @@ The server saves a copy of the database to R2 every night (`backups/YYYY-MM-DD.j
 - `GET /auth/reset/{token}` (no login): `{ name, email }` if the link is still good.
 - `POST /auth/reset` (no login) `{ token, password, client }`: sets the password, logs out every other device, and logs in (same response as `/auth/login`).
 - `POST /company/users/{id}/reset-link` (company owner) and `POST /admin/users/{id}/reset-link` (admin): `{ link, hours }`, a one time link good for 24 hours.
-- `GET /admin/companies/{id}/users` (admin): each user's `id, name, email, phone, role, active, created_at, last_login_at`. Passwords are never returned.
+- `GET /admin/companies/{id}/users` (admin): `{ users, invites }`. Each user has `id, name, email, phone, role, active, created_at, last_login_at, invited_by_name` ("You" when Brandon made the invite, the customer's name when their owner did, null if unknown). `invites` are the customer's invite links not used yet: `code, role, note, created_at, expires_at, created_by_name, link`. Cancel one with `DELETE /admin/invites/{code}`. Passwords are never returned.
+- **Team notices.** Brandon gets an email and a push when someone accepts an invite and creates an account (a new customer, or someone joining a team), when a customer's owner makes a team invite, and when an owner removes someone. The push has `"type": "team"` and `"company_id"`, with `thread-id` `team`; tapping it should open that customer's people list. A new access request from the website or app sends a push with `"type": "invite_request"` and `"request_id"`; tapping it should open that request with Approve and Dismiss.
 - `DELETE /admin/users/{id}` and `POST /admin/users/{id}/restore` (admin): remove or restore someone's access. Accounts deleted by their owner (DELETE /me) show as "Deleted user" and can't be restored (`404`).
 
 
