@@ -106,16 +106,28 @@ struct AdminTabView: View {
     @Environment(AppSession.self) private var session
     @Environment(\.scenePhase) private var scenePhase
 
+    private enum Tab: Hashable { case deliveries, customers, invoices, more }
+
     @State private var newCount = 0
+    @State private var tab: Tab = .deliveries
+    /// The Deliveries stack, so a tapped notification can open its delivery.
+    @State private var deliveriesPath = NavigationPath()
 
     var body: some View {
-        TabView {
-            NavigationStack {
-                DeliveriesListView(isAdmin: true, newCount: $newCount)
-                    .appDestinations(isAdmin: true)
+        TabView(selection: $tab) {
+            NavigationStack(path: $deliveriesPath) {
+                DeliveriesListView(isAdmin: true, newCount: $newCount) { deliveryID in
+                    // A tapped notification: show the Deliveries tab with that delivery (or just the list).
+                    tab = .deliveries
+                    var path = NavigationPath()
+                    if let deliveryID { path.append(DeliveryRoute(id: deliveryID)) }
+                    deliveriesPath = path
+                }
+                .appDestinations(isAdmin: true)
             }
             .tabItem { Label("Deliveries", systemImage: "shippingbox") }
             .badge(newCount)
+            .tag(Tab.deliveries)
 
             NavigationStack {
                 CustomersView()
@@ -123,23 +135,37 @@ struct AdminTabView: View {
             }
             .tabItem { Label("Customers", systemImage: "building.2") }
             .badge(session.inviteRequests.requests.count)
+            .tag(Tab.customers)
 
             NavigationStack {
                 InvoicesView()
                     .appDestinations(isAdmin: true)
             }
             .tabItem { Label("Invoices", systemImage: "doc.text") }
+            .tag(Tab.invoices)
 
             NavigationStack {
                 MoreView()
             }
             .tabItem { Label("More", systemImage: "ellipsis.circle") }
+            .badge(Outbox.shared.blockedCount)
+            .tag(Tab.more)
         }
         // Keep the cached client list and invite requests fresh: on launch and whenever the app
         // comes back to the foreground.
         .task { await refreshShared() }
         .onChange(of: scenePhase) { _, phase in
-            if phase == .active { Task { await refreshShared() } }
+            if phase == .active {
+                Task { await refreshShared() }
+                // Send waiting changes and re-read the notification permission (it may have changed).
+                Outbox.shared.resume()
+                Task { await PushManager.shared.refreshAuthorization() }
+            }
+            if phase == .background {
+                // Save the work day's GPS count now, and use the background time to finish any uploads.
+                LiveDayManager.shared.saveNow()
+                Outbox.shared.process()
+            }
         }
     }
 

@@ -3,7 +3,7 @@
 
 import SwiftUI
 
-/// Admin "More" tab: mileage, backups, test notification and account.
+/// Admin "More" tab: mileage, backups, test notification, the outbox and account.
 struct MoreView: View {
     var body: some View {
         List {
@@ -16,6 +16,19 @@ struct MoreView: View {
                 }
                 NavigationLink { TestNotificationView() } label: {
                     Label("Send test notification", systemImage: "bell.badge")
+                }
+            }
+            .brandRow()
+
+            Section {
+                NavigationLink { OutboxView() } label: {
+                    Label("Outbox", systemImage: "icloud.and.arrow.up")
+                        .badge(Outbox.shared.count)
+                }
+            } footer: {
+                if Outbox.shared.blockedCount > 0 {
+                    Text("The portal refused a change. Open the Outbox to fix or discard it.")
+                        .foregroundStyle(Brand.danger)
                 }
             }
             .brandRow()

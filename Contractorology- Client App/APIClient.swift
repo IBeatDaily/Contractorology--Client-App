@@ -95,8 +95,9 @@ nonisolated struct DeliveryInvoiceSummary: Codable, Hashable, Sendable {
 nonisolated struct Delivery: Codable, Identifiable, Hashable, Sendable {
     let id: String
     let number: Int?
-    let status: String?
-    let statusLabel: String?
+    // `var` so the admin build's outbox can show queued status, tracking and signature changes right away.
+    var status: String?
+    var statusLabel: String?
     let companyId: String?
     let companyName: String?
     let createdBy: String?
@@ -115,10 +116,10 @@ nonisolated struct Delivery: Codable, Identifiable, Hashable, Sendable {
     let items: String?
     let notes: String?
     let signatureRequired: Bool?
-    let hasSignature: Bool?
+    var hasSignature: Bool?
     let signatureUrl: String?
-    let receivedBy: String?
-    let signedAt: String?
+    var receivedBy: String?
+    var signedAt: String?
     let driverNotes: String?
     let photoCount: Int?
     let loadType: String?
@@ -139,11 +140,11 @@ nonisolated struct Delivery: Codable, Identifiable, Hashable, Sendable {
     let invoice: DeliveryInvoiceSummary?
     let shareUrl: String?
     let source: String?
-    let tracking: Bool?
-    let acceptedAt: String?
-    let pickedUpAt: String?
-    let deliveredAt: String?
-    let cancelledAt: String?
+    var tracking: Bool?
+    var acceptedAt: String?
+    var pickedUpAt: String?
+    var deliveredAt: String?
+    var cancelledAt: String?
     let createdAt: String?
     let updatedAt: String?
 
@@ -443,6 +444,8 @@ nonisolated struct MileageSummary: Codable, Sendable {
     let totalMiles: Double?
     let days: Int?
     let byMonth: [String: Double]?
+    /// The trips in the range (used by the work day to find a segment's trip).
+    var trips: [MileageTrip]? = nil
 }
 
 nonisolated struct Backup: Codable, Identifiable, Hashable, Sendable {
@@ -731,7 +734,9 @@ final class APIClient {
         _ path: String,
         query: [String: String?] = [:],
         body: JSONBody? = nil,
-        authorized: Bool = true
+        authorized: Bool = true,
+        rawBody: (data: Data, contentType: String)? = nil,
+        timeout: TimeInterval? = nil
     ) async throws -> (Data, HTTPURLResponse) {
         #if DEBUG
         if DemoMode.isOn {
@@ -765,7 +770,11 @@ final class APIClient {
         if let sentToken {
             request.setValue("Bearer \(sentToken)", forHTTPHeaderField: "Authorization")
         }
-        if let body {
+        if let timeout { request.timeoutInterval = timeout }
+        if let rawBody {
+            request.setValue(rawBody.contentType, forHTTPHeaderField: "Content-Type")
+            request.httpBody = rawBody.data
+        } else if let body {
             request.setValue("application/json", forHTTPHeaderField: "Content-Type")
             request.httpBody = try JSONSerialization.data(withJSONObject: body)
         } else if method != "GET" && method != "DELETE" {
@@ -879,7 +888,7 @@ final class APIClient {
             "password": password,
             "client": "app",
             "device_id": KeychainStore.deviceID(),
-            "device_name": UIDevice.current.name,
+            "device_name": DeviceName.loginName,
         ]
         if let code { body["code"] = code }
         return try await send("POST", "/auth/login", body: body, authorized: false)
@@ -1160,3 +1169,142 @@ final class APIClient {
     }
     #endif
 }
+
+#if ADMIN
+// MARK: - Admin: typed requests (outbox, work day, location, push)
+//
+// The driver features send Encodable bodies (snake_case keys, ISO 8601 dates with milliseconds) and decode
+// replies that contain real `Date`s. These helpers go through the same `data(...)` pipeline as everything
+// else, so the token rules, 401 sign out and error messages are exactly the same.
+
+enum HTTPMethod: String {
+    case get = "GET", post = "POST", patch = "PATCH", delete = "DELETE"
+}
+
+/// For endpoints whose reply isn't needed (`{ "ok": true }` or nothing).
+nonisolated struct EmptyResponse: Decodable, Sendable {}
+
+/// `{ "delivery": {...} }` from the status, tracking and signature endpoints.
+nonisolated struct DeliveryResponse: Decodable, Sendable {
+    let delivery: Delivery
+}
+
+extension APIClient {
+    nonisolated static let typedDecoder: JSONDecoder = {
+        let decoder = JSONDecoder()
+        decoder.keyDecodingStrategy = .convertFromSnakeCase
+        decoder.dateDecodingStrategy = .custom { decoder in
+            let container = try decoder.singleValueContainer()
+            let string = try container.decode(String.self)
+            if let date = APIClient.parseISODate(string) { return date }
+            throw DecodingError.dataCorruptedError(
+                in: container, debugDescription: "Invalid ISO 8601 date: \(string)")
+        }
+        return decoder
+    }()
+
+    nonisolated static let typedEncoder: JSONEncoder = {
+        let encoder = JSONEncoder()
+        encoder.keyEncodingStrategy = .convertToSnakeCase
+        encoder.dateEncodingStrategy = .custom { date, encoder in
+            var container = encoder.singleValueContainer()
+            try container.encode(APIClient.isoString(from: date))
+        }
+        return encoder
+    }()
+
+    /// Parses server timestamps like `2026-12-11T14:10:00.000Z` (fractional seconds optional).
+    nonisolated static func parseISODate(_ string: String) -> Date? {
+        if let date = try? Date.ISO8601FormatStyle(includingFractionalSeconds: true).parse(string) { return date }
+        return try? Date.ISO8601FormatStyle().parse(string)
+    }
+
+    /// Formats a date the way the server writes them (UTC with milliseconds).
+    nonisolated static func isoString(from date: Date) -> String {
+        date.formatted(Date.ISO8601FormatStyle(includingFractionalSeconds: true))
+    }
+
+    /// Request with no body (GET, DELETE, or a POST that takes no input).
+    func send<Response: Decodable>(
+        _ method: HTTPMethod,
+        _ path: String,
+        query: [URLQueryItem] = [],
+        as type: Response.Type = Response.self
+    ) async throws -> Response {
+        var dictionary: [String: String?] = [:]
+        for item in query { dictionary[item.name] = item.value }
+        let (data, _) = try await self.data(method.rawValue, path, query: dictionary)
+        return try decodeTyped(Response.self, from: data)
+    }
+
+    /// Request with a JSON body.
+    func send<Body: Encodable, Response: Decodable>(
+        _ method: HTTPMethod,
+        _ path: String,
+        body: Body,
+        as type: Response.Type = Response.self
+    ) async throws -> Response {
+        let encoded: Data
+        do {
+            encoded = try Self.typedEncoder.encode(body)
+        } catch {
+            throw APIError.decoding("This change couldn't be prepared for sending.")
+        }
+        let (data, _) = try await self.data(method.rawValue, path, rawBody: (encoded, "application/json"))
+        return try decodeTyped(Response.self, from: data)
+    }
+
+    /// multipart/form-data upload (photos and signatures), with a 120 second timeout.
+    func upload<Response: Decodable>(
+        _ path: String,
+        form: MultipartForm,
+        as type: Response.Type = Response.self
+    ) async throws -> Response {
+        let (data, _) = try await self.data("POST", path, rawBody: (form.encoded(), form.contentType), timeout: 120)
+        return try decodeTyped(Response.self, from: data)
+    }
+
+    private func decodeTyped<Response: Decodable>(_ type: Response.Type, from data: Data) throws -> Response {
+        if Response.self == EmptyResponse.self, let empty = EmptyResponse() as? Response { return empty }
+        do {
+            return try Self.typedDecoder.decode(Response.self, from: data)
+        } catch {
+            throw APIError.decoding("The server sent something this app didn't understand. Try again, or update the app.")
+        }
+    }
+}
+
+/// Builds a multipart/form-data body. Repeat `addFile` with the same name to send several files.
+nonisolated struct MultipartForm: Sendable {
+    let boundary = "Boundary-\(UUID().uuidString)"
+    private var parts: [Data] = []
+
+    var contentType: String { "multipart/form-data; boundary=\(boundary)" }
+
+    mutating func addField(_ name: String, _ value: String?) {
+        guard let value, !value.isEmpty else { return }
+        var part = Data()
+        part.append(Data("--\(boundary)\r\n".utf8))
+        part.append(Data("Content-Disposition: form-data; name=\"\(name)\"\r\n\r\n".utf8))
+        part.append(Data("\(value)\r\n".utf8))
+        parts.append(part)
+    }
+
+    mutating func addFile(_ name: String, filename: String, mimeType: String, data: Data) {
+        var part = Data()
+        part.append(Data("--\(boundary)\r\n".utf8))
+        part.append(Data("Content-Disposition: form-data; name=\"\(name)\"; filename=\"\(filename)\"\r\n".utf8))
+        part.append(Data("Content-Type: \(mimeType)\r\n\r\n".utf8))
+        part.append(data)
+        part.append(Data("\r\n".utf8))
+        parts.append(part)
+    }
+
+    func encoded() -> Data {
+        var body = Data()
+        parts.forEach { body.append($0) }
+        body.append(Data("--\(boundary)--\r\n".utf8))
+        return body
+    }
+}
+#endif

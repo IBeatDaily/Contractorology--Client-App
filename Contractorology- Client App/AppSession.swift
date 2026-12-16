@@ -12,6 +12,10 @@ final class AppSession {
         case offline(String)
     }
 
+    /// The app's one session. Shared so the admin build's app delegate can install the 401 handler during
+    /// a background launch, before any screen exists.
+    static let shared = AppSession()
+
     private(set) var phase: Phase = .launching
     /// Shown once on the login screen after being signed out by a 401.
     var signedOutNotice: String?
@@ -70,9 +74,21 @@ final class AppSession {
             }
             #endif
             phase = .loggedIn(user)
+            #if ADMIN
+            didLogIn(user)
+            #endif
         } catch let error as APIError where error.status == 401 {
             phase = .loggedOut
         } catch {
+            #if ADMIN
+            // Like the driver app: with no signal (or the server briefly down), open with the last admin
+            // login so the work day and the outbox keep going. A later 401 still signs out.
+            if api.token != nil, Self.isTemporary(error), let cached = Self.cachedAdmin {
+                phase = .loggedIn(cached)
+                didLogIn(cached)
+                return
+            }
+            #endif
             phase = api.token == nil ? .loggedOut : .offline(userMessage(for: error) ?? "Can't reach Contractorology right now.")
         }
     }
@@ -92,14 +108,26 @@ final class AppSession {
         api.setToken(response.token)
         signedOutNotice = nil
         phase = .loggedIn(response.user)
+        #if ADMIN
+        didLogIn(response.user)
+        #endif
     }
 
     func updateUser(_ user: User) {
         phase = .loggedIn(user)
+        #if ADMIN
+        if user.roleKind == .admin { Self.cachedAdmin = user }
+        #endif
     }
 
     /// POST /auth/logout, then forget the token either way.
     func logout() async {
+        #if ADMIN
+        // Unregister this phone's push token while the login token still works. A notification tapped
+        // earlier shouldn't open after someone else logs in here.
+        await PushManager.shared.unregister()
+        PushManager.shared.pendingTap = nil
+        #endif
         try? await api.logout()
         signOutLocally()
     }
@@ -121,5 +149,56 @@ final class AppSession {
         ImageLoader.shared.clear()
         APIClient.clearDownloads()
         RememberedPickup.clear()
+        #if ADMIN
+        // Stop GPS and forget the push registration. Waiting outbox changes and the work day are kept and
+        // carry on after the next login, like the driver app.
+        PushManager.shared.didLogOut()
+        LocationSharing.shared.stop()
+        LiveDayManager.shared.pauseForLogout()
+        Self.cachedAdmin = nil
+        #endif
     }
+
+    #if ADMIN
+    // MARK: Admin: driver work after login
+
+    /// The admin is logged in: resume waiting uploads and a running work day, and register for push.
+    /// Started here, not from a view, so no screen (including the Face ID lock) can start or pause them.
+    private func didLogIn(_ user: User) {
+        guard user.roleKind == .admin else { return }
+        Self.cachedAdmin = user
+        Outbox.shared.resume()
+        LiveDayManager.shared.resumeAfterLaunch()
+        Task { await PushManager.shared.setUpAfterLogin() }
+    }
+
+    /// Errors that say nothing about whether the saved login is still good: no connection, a timeout,
+    /// too many requests, a 5xx, or a reply the app couldn't read. Same rule the outbox retries on.
+    private static func isTemporary(_ error: Error) -> Bool {
+        guard let error = error as? APIError else { return false }
+        switch error {
+        case .network, .decoding:
+            return true
+        case .server(let status, _):
+            return status == 0 || status == 408 || status == 429 || status >= 500
+        default:
+            return false
+        }
+    }
+
+    /// The last admin user, so the admin build can open offline. Not secret, so UserDefaults is fine.
+    private static var cachedAdmin: User? {
+        get {
+            guard let data = UserDefaults.standard.data(forKey: "cachedAdminUser") else { return nil }
+            return try? JSONDecoder().decode(User.self, from: data)
+        }
+        set {
+            if let newValue, let data = try? JSONEncoder().encode(newValue) {
+                UserDefaults.standard.set(data, forKey: "cachedAdminUser")
+            } else {
+                UserDefaults.standard.removeObject(forKey: "cachedAdminUser")
+            }
+        }
+    }
+    #endif
 }

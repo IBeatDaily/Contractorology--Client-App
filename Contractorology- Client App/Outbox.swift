@@ -1,0 +1,678 @@
+#if ADMIN
+// Admin build only (the "Contractorology Admin" scheme). Not compiled into the customer app.
+// Brought over from the driver app (Core/Outbox.swift).
+
+import Foundation
+import Observation
+import UIKit
+
+// MARK: - Queued actions
+
+/// `POST /deliveries/{id}/status`, recorded at the moment the driver tapped.
+nonisolated struct OutboxStatusAction: Codable, Sendable {
+    var status: DeliveryStatus
+    var note: String?
+    var lat: Double?
+    var lng: Double?
+    var receivedBy: String?
+    var force: Bool
+    /// When the button was tapped. Sent as `at` so the timeline shows the real time.
+    var at: Date
+}
+
+/// One photo for `POST /deliveries/{id}/photos`. The JPEG stays on disk until the server confirms it.
+nonisolated struct OutboxPhotoAction: Codable, Sendable {
+    /// Made when the photo was taken. Sent as `client_id`, so a retry is never saved twice.
+    let clientID: UUID
+    let kind: PhotoKind
+    let takenAt: Date
+    let lat: Double?
+    let lng: Double?
+    let fileName: String
+}
+
+/// `POST /deliveries/{id}/signature`. The JPEG stays on disk until the server confirms it.
+nonisolated struct OutboxSignatureAction: Codable, Sendable {
+    let signerName: String
+    /// When they signed. Sent as `signed_at`, which is what makes a retry safe.
+    let signedAt: Date
+    let lat: Double?
+    let lng: Double?
+    let fileName: String
+}
+
+nonisolated enum OutboxAction: Codable, Sendable {
+    case status(OutboxStatusAction)
+    /// Start driving (`true`) or Stop sharing (`false`).
+    case tracking(on: Bool)
+    case photo(OutboxPhotoAction)
+    case signature(OutboxSignatureAction)
+    case mileage(MileageUpload)
+    /// Work day: Start day, Switch, End day, Keep going, and Confirm miles. All in one lane, in order.
+    case liveDayStart(LiveDayStartAction)
+    case liveDaySwitch(LiveDaySwitchAction)
+    case liveDayEnd(LiveDayEndAction)
+    case liveDayExtend(minutes: Int)
+    case mileageConfirm(MileageConfirmAction)
+
+    var isLiveDay: Bool {
+        switch self {
+        case .liveDayStart, .liveDaySwitch, .liveDayEnd, .liveDayExtend, .mileageConfirm: true
+        default: false
+        }
+    }
+}
+
+/// One waiting change. Saved to disk the moment it's made and removed only after the server confirms it.
+nonisolated struct OutboxItem: Codable, Identifiable, Sendable {
+    let id: UUID
+    /// Nil for mileage entries.
+    let deliveryID: String?
+    let deliveryNumber: Int?
+    /// When the driver made the change. Items are sent oldest first.
+    let createdAt: Date
+    var action: OutboxAction
+    /// The last failure, shown in the outbox list.
+    var lastError: String?
+    /// The server refused it (4xx other than 401). Its delivery's queue is stopped until it's fixed or discarded.
+    var isBlocked = false
+    /// HTTP status of the refusal (for example 409 when a signature is missing).
+    var errorStatus: Int?
+
+    /// Items in the same lane are sent strictly in order; lanes don't wait for each other.
+    var lane: String { deliveryID ?? (action.isLiveDay ? "liveDay" : "mileage") }
+
+    /// The file this item keeps on disk, if any.
+    var fileName: String? {
+        switch action {
+        case .photo(let photo): photo.fileName
+        case .signature(let signature): signature.fileName
+        default: nil
+        }
+    }
+
+    /// True for a Delivered status refused because the signature is missing (409): fixable with a note and `force`.
+    var needsUnsignedReason: Bool {
+        guard isBlocked, errorStatus == 409, case .status(let status) = action else { return false }
+        return status.status == .delivered && !status.force
+    }
+
+    /// "Delivered", "Drop off photo", "Signature (Joe)", "Mileage for Dec 12"…
+    @MainActor var title: String {
+        switch action {
+        case .status(let status):
+            return status.status == .delivered && status.force ? "Delivered (not signed)" : status.status.label
+        case .tracking(let on):
+            return on ? "Start driving" : "Stop sharing location"
+        case .photo(let photo):
+            return "\(photo.kind.label) photo"
+        case .signature(let signature):
+            return "Signature (\(signature.signerName))"
+        case .mileage(let upload):
+            let day = Fmt.day(upload.date) ?? upload.date
+            return upload.endedAt == nil ? "Mileage for \(day) (day running)" : "Mileage for \(day)"
+        case .liveDayStart(let start):
+            return "Start day at \(Fmt.editable(start.odometer))"
+        case .liveDaySwitch(let change):
+            return "Switch customer at \(Fmt.editable(change.odometer))"
+        case .liveDayEnd(let end):
+            return "End day at \(Fmt.editable(end.odometer))"
+        case .liveDayExtend(let minutes):
+            return "Keep sharing \(minutes) more minutes"
+        case .mileageConfirm(let confirm):
+            return "Confirm \(Fmt.milesOneDecimal(confirm.miles)) for \(Fmt.day(confirm.date) ?? confirm.date)"
+        }
+    }
+
+    /// "#1012", "Mileage" or "Work day".
+    var subject: String {
+        if let deliveryNumber { return "#\(deliveryNumber)" }
+        if action.isLiveDay { return "Work day" }
+        return deliveryID == nil ? "Mileage" : "Delivery"
+    }
+}
+
+// MARK: - Outbox
+
+/// Every change the driver makes (status, Start/Stop driving, photos, signatures, mileage) goes here
+/// first and is sent from here, so nothing is lost when there's no signal.
+///
+/// - Saved in `Application Support/Outbox` (a JSON list plus the photo and signature JPEGs).
+/// - Sends right away when there's a connection, so with good signal it feels the same as sending directly.
+/// - Sends in order per delivery (picked up always before delivered), oldest first. Different deliveries
+///   and the mileage log don't wait for each other.
+/// - Retries when the connection comes back, when the app comes to the foreground, after login, and every
+///   30 seconds while anything is waiting. Asks iOS for background time so it keeps going after the phone locks.
+/// - Network errors, timeouts and 5xx: keep and retry. 401: pause until the driver logs in again.
+///   Other 4xx: stop that delivery's queue and mark the item so the driver can fix or discard it.
+/// - The server ignores repeats (same status, photo `client_id`, signature `signed_at`, mileage `client_id`),
+///   so resending something that may already have gone through is always safe.
+@Observable
+final class Outbox {
+    static let shared = Outbox()
+
+    /// What a screen waiting on one change learns about it.
+    enum Outcome {
+        /// The server confirmed it. Status, tracking and signature changes return the updated delivery.
+        case sent(Delivery?)
+        /// Not sent yet (no signal, slow server, or waiting behind an earlier change). It stays queued.
+        case queued
+        /// The server refused it (4xx). It's still in the outbox, marked with the error.
+        case rejected(APIError)
+    }
+
+    private(set) var items: [OutboxItem] = []
+    /// The item being sent right now.
+    private(set) var sendingID: UUID?
+    /// Bumped after each item is confirmed, so open screens can reload.
+    private(set) var completionTick = 0
+    private(set) var lastCompletedDeliveryID: String?
+
+    private let api: APIClient
+    private var runTask: Task<Void, Never>?
+    private var retryTask: Task<Void, Never>?
+    private var backgroundTask: UIBackgroundTaskIdentifier = .invalid
+    private var waiters: [UUID: CheckedContinuation<Outcome, Never>] = [:]
+    /// Outcomes of recently finished items, in case a screen asks right after it finished.
+    private var finished: [UUID: Outcome] = [:]
+
+    private static var folder: URL {
+        URL.applicationSupportDirectory.appending(path: "Outbox", directoryHint: .isDirectory)
+    }
+    private static var filesFolder: URL { folder.appending(path: "Files", directoryHint: .isDirectory) }
+    private static var listFile: URL { folder.appending(path: "outbox.json") }
+
+    init(api: APIClient = .shared) {
+        self.api = api
+        load()
+    }
+
+    // MARK: - Queries
+
+    var count: Int { items.count }
+    var blockedCount: Int { items.count(where: \.isBlocked) }
+
+    func items(for deliveryID: String) -> [OutboxItem] {
+        items.filter { $0.deliveryID == deliveryID }
+    }
+
+    func hasPending(deliveryID: String) -> Bool {
+        items.contains { $0.deliveryID == deliveryID }
+    }
+
+    func hasBlocked(deliveryID: String) -> Bool {
+        items.contains { $0.deliveryID == deliveryID && $0.isBlocked }
+    }
+
+    /// True while a status change (for example Delivered) for this delivery hasn't reached the server.
+    func hasPendingStatus(_ status: DeliveryStatus, deliveryID: String) -> Bool {
+        items.contains {
+            guard $0.deliveryID == deliveryID, case .status(let action) = $0.action else { return false }
+            return action.status == status
+        }
+    }
+
+    /// Photos for this delivery that haven't uploaded yet, oldest first.
+    func pendingPhotos(deliveryID: String) -> [OutboxItem] {
+        items.filter {
+            guard $0.deliveryID == deliveryID, case .photo = $0.action else { return false }
+            return true
+        }
+    }
+
+    func hasPendingPhoto(deliveryID: String, kind: PhotoKind) -> Bool {
+        items.contains {
+            guard $0.deliveryID == deliveryID, case .photo(let photo) = $0.action else { return false }
+            return photo.kind == kind
+        }
+    }
+
+    /// The newest signature for this delivery that hasn't uploaded yet.
+    func pendingSignature(deliveryID: String) -> (item: OutboxItem, signature: OutboxSignatureAction)? {
+        for item in items.reversed() where item.deliveryID == deliveryID {
+            if case .signature(let signature) = item.action { return (item, signature) }
+        }
+        return nil
+    }
+
+    func fileURL(_ name: String) -> URL {
+        Self.filesFolder.appending(path: name)
+    }
+
+    /// The delivery as it will be once everything waiting for it has uploaded: the server's copy with
+    /// queued status, tracking and signature changes applied on top.
+    func overlay(_ delivery: Delivery) -> Delivery {
+        var result = delivery
+        for item in items where item.deliveryID == delivery.id {
+            switch item.action {
+            case .status(let status):
+                result.applyStatus(status.status, at: status.at, receivedBy: status.receivedBy)
+            case .tracking(let on):
+                result.tracking = on
+            case .signature(let signature):
+                result.hasSignature = true
+                result.receivedBy = signature.signerName
+                result.signedAt = APIClient.isoString(from: signature.signedAt)
+            default:
+                break
+            }
+        }
+        return result
+    }
+
+    // MARK: - Adding
+
+    /// Queues a status or tracking change and starts sending. Returns the item's id.
+    @discardableResult
+    func enqueue(_ action: OutboxAction, deliveryID: String?, deliveryNumber: Int?, createdAt: Date = .now) -> UUID {
+        let item = OutboxItem(
+            id: UUID(), deliveryID: deliveryID, deliveryNumber: deliveryNumber,
+            createdAt: createdAt, action: action
+        )
+        insert(item)
+        return item.id
+    }
+
+    /// Saves the JPEG to disk first, then queues the photo. Throws only if the file can't be written.
+    @discardableResult
+    func enqueuePhoto(
+        jpeg: Data, kind: PhotoKind, takenAt: Date, lat: Double?, lng: Double?,
+        deliveryID: String, deliveryNumber: Int?
+    ) throws -> UUID {
+        let clientID = UUID()
+        let fileName = "photo-\(clientID.uuidString).jpg"
+        try writeFile(jpeg, named: fileName)
+        let action = OutboxPhotoAction(
+            clientID: clientID, kind: kind, takenAt: takenAt, lat: lat, lng: lng, fileName: fileName)
+        return enqueue(.photo(action), deliveryID: deliveryID, deliveryNumber: deliveryNumber, createdAt: takenAt)
+    }
+
+    /// Saves the signature JPEG to disk first, then queues it. Throws only if the file can't be written.
+    @discardableResult
+    func enqueueSignature(
+        jpeg: Data, signerName: String, signedAt: Date, lat: Double?, lng: Double?,
+        deliveryID: String, deliveryNumber: Int?
+    ) throws -> UUID {
+        let fileName = "signature-\(UUID().uuidString).jpg"
+        try writeFile(jpeg, named: fileName)
+        let action = OutboxSignatureAction(
+            signerName: signerName, signedAt: signedAt, lat: lat, lng: lng, fileName: fileName)
+        return enqueue(.signature(action), deliveryID: deliveryID, deliveryNumber: deliveryNumber, createdAt: signedAt)
+    }
+
+    /// Queues a mileage save. Each one carries the whole day, so an older unsent copy of the same day
+    /// is simply replaced (unless it's being sent right now or was refused).
+    func enqueueMileage(_ upload: MileageUpload) {
+        items.removeAll { item in
+            guard case .mileage(let queued) = item.action else { return false }
+            return queued.clientId == upload.clientId && item.id != sendingID && !item.isBlocked
+        }
+        enqueue(.mileage(upload), deliveryID: nil, deliveryNumber: nil)
+    }
+
+    // MARK: - Waiting for one item
+
+    /// Waits until the item is sent or refused, or until `timeout`. Lets a screen behave exactly as before
+    /// when there's signal (show the server's answer or error), and carry on offline when there isn't.
+    func outcome(for id: UUID, timeout: Duration = .seconds(12)) async -> Outcome {
+        if let done = finished.removeValue(forKey: id) { return done }
+        guard let item = items.first(where: { $0.id == id }) else { return .sent(nil) }
+        if item.isBlocked, let message = item.lastError {
+            return .rejected(.server(status: item.errorStatus ?? 400, message: message))
+        }
+        guard Connectivity.shared.isOnline, api.token != nil else { return .queued }
+
+        return await withCheckedContinuation { continuation in
+            waiters[id] = continuation
+            Task { [weak self] in
+                try? await Task.sleep(for: timeout)
+                self?.waiters.removeValue(forKey: id)?.resume(returning: .queued)
+            }
+        }
+    }
+
+    // MARK: - Retrying, fixing, discarding
+
+    /// "Try now", foreground, and after login: send everything that isn't refused.
+    func resume() {
+        for index in items.indices where !items[index].isBlocked && items[index].lastError != nil {
+            items[index].lastError = nil
+        }
+        process()
+    }
+
+    /// NWPathMonitor says the signal is back.
+    func connectionReturned() {
+        process()
+    }
+
+    /// Tries a refused item again (for example after fixing the problem in the portal).
+    func retry(_ id: UUID) {
+        guard let index = items.firstIndex(where: { $0.id == id }) else { return }
+        items[index].isBlocked = false
+        items[index].lastError = nil
+        items[index].errorStatus = nil
+        save()
+        process()
+    }
+
+    /// Fixes a Delivered refused for a missing signature: adds the "Not signed" note and sends with `force`.
+    func resendWithoutSignature(_ id: UUID, reason: String) {
+        guard let index = items.firstIndex(where: { $0.id == id }),
+              case .status(var status) = items[index].action else { return }
+        let extra = status.note?.nilIfBlank.map { " (\($0))" } ?? ""
+        status.note = "Not signed: \(reason.trimmed)\(extra)"
+        status.force = true
+        items[index].action = .status(status)
+        retry(id)
+    }
+
+    /// Permanently removes a waiting item and its file (only after the driver confirms).
+    func discard(_ id: UUID) {
+        guard id != sendingID, let index = items.firstIndex(where: { $0.id == id }) else { return }
+        let item = items.remove(at: index)
+        deleteFile(of: item)
+        save()
+        waiters.removeValue(forKey: id)?.resume(returning: .queued)
+        // The rest of that delivery's changes can go now.
+        process()
+    }
+
+    /// Removes everything (logout, only after the driver confirms).
+    func discardAll() {
+        runTask?.cancel()
+        for item in items { deleteFile(of: item) }
+        items = []
+        save()
+        for waiter in waiters.values { waiter.resume(returning: .queued) }
+        waiters = [:]
+    }
+
+    // MARK: - Sending
+
+    private enum SendResult {
+        case sent
+        /// No connection, or signed out: stop this run, try again later.
+        case stopRun
+        /// The server had a problem with this one (5xx): try the other lanes, retry this one later.
+        case skipLane
+        /// Refused: this lane is stopped until the driver deals with it.
+        case blocked
+    }
+
+    /// Sends waiting items one at a time until everything is sent or nothing more can go right now.
+    func process() {
+        guard runTask == nil, api.token != nil, nextItem(skipping: []) != nil else {
+            scheduleRetry()
+            return
+        }
+        beginBackgroundTime()
+        runTask = Task { [weak self] in
+            await self?.run()
+        }
+    }
+
+    private func run() async {
+        var skippedLanes: Set<String> = []
+        while api.token != nil, !Task.isCancelled, let item = nextItem(skipping: skippedLanes) {
+            let result = await send(item)
+            if result == .stopRun { break }
+            if result == .skipLane { skippedLanes.insert(item.lane) }
+        }
+        runTask = nil
+        endBackgroundTime()
+        scheduleRetry()
+    }
+
+    /// The oldest item that's first in its lane, skipping lanes that are stopped.
+    private func nextItem(skipping skipped: Set<String>) -> OutboxItem? {
+        var seen: Set<String> = []
+        for item in items {
+            guard seen.insert(item.lane).inserted else { continue }
+            if item.isBlocked || skipped.contains(item.lane) { continue }
+            return item
+        }
+        return nil
+    }
+
+    private func send(_ item: OutboxItem) async -> SendResult {
+        sendingID = item.id
+        defer { sendingID = nil }
+
+        do {
+            let delivery = try await perform(item)
+            complete(item, delivery: delivery)
+            return .sent
+        } catch let error as APIError {
+            switch error {
+            case .unauthorized:
+                // The login screen is showing. Carry on from here once logged in again.
+                fail(item, message: "Signed out. Will continue after you log in.", outcome: .queued)
+                return .stopRun
+            case .network:
+                fail(item, message: "No connection. Will retry automatically.", outcome: .queued)
+                return .stopRun
+            case .decoding:
+                // The server accepted it (2xx) but sent something unexpected back. It went through.
+                complete(item, delivery: nil)
+                return .sent
+            case .server(let status, let message) where status == 0 || status == 408 || status == 429 || status >= 500:
+                fail(item, message: message, outcome: .queued)
+                return .skipLane
+            case .server(let status, let message):
+                block(item, status: status, message: message, error: error)
+                return .blocked
+            default:
+                // Any other refusal (login replies, duplicate client) can't be fixed by retrying.
+                block(item, status: error.status ?? 400, message: error.localizedDescription, error: error)
+                return .blocked
+            }
+        } catch {
+            // Only reading the saved photo or signature file can fail here.
+            let apiError = APIError.server(status: 400, message: "The saved file is missing: \(error.localizedDescription)")
+            block(item, status: 400, message: apiError.localizedDescription, error: apiError)
+            return .blocked
+        }
+    }
+
+    /// Sends one item. Returns the updated delivery for status, tracking and signature changes.
+    private func perform(_ item: OutboxItem) async throws -> Delivery? {
+        let deliveryID = item.deliveryID ?? ""
+        switch item.action {
+        case .status(let action):
+            let body = StatusUpdateRequest(
+                status: action.status, note: action.note, lat: action.lat, lng: action.lng,
+                receivedBy: action.receivedBy, force: action.force ? true : nil, at: action.at
+            )
+            let response: DeliveryResponse = try await api.send(.post, "/deliveries/\(deliveryID)/status", body: body)
+            return response.delivery
+
+        case .tracking(let on):
+            let response: DeliveryResponse = try await api.send(
+                .post, "/deliveries/\(deliveryID)/tracking", body: TrackingRequest(on: on))
+            return response.delivery
+
+        case .photo(let photo):
+            let data = try Data(contentsOf: fileURL(photo.fileName))
+            var form = MultipartForm()
+            form.addField("kind", photo.kind.rawValue)
+            form.addField("taken_at", APIClient.isoString(from: photo.takenAt))
+            form.addField("lat", photo.lat.map { String($0) })
+            form.addField("lng", photo.lng.map { String($0) })
+            form.addField("client_id", photo.clientID.uuidString.lowercased())
+            form.addFile("file", filename: "photo.jpg", mimeType: "image/jpeg", data: data)
+            let _: PhotoUploadResponse = try await api.upload("/deliveries/\(deliveryID)/photos", form: form)
+            return nil
+
+        case .signature(let signature):
+            let data = try Data(contentsOf: fileURL(signature.fileName))
+            var form = MultipartForm()
+            form.addFile("file", filename: "signature.jpg", mimeType: "image/jpeg", data: data)
+            form.addField("signer_name", signature.signerName)
+            form.addField("lat", signature.lat.map { String($0) })
+            form.addField("lng", signature.lng.map { String($0) })
+            form.addField("signed_at", APIClient.isoString(from: signature.signedAt))
+            let response: DeliveryResponse = try await api.upload("/deliveries/\(deliveryID)/signature", form: form)
+            return response.delivery
+
+        case .mileage(let upload):
+            let _: MileageTripResponse = try await api.send(.post, "/mileage", body: upload)
+            return nil
+
+        case .liveDayStart(let start):
+            let body = LiveDayStartRequest(
+                companyId: start.companyID, odometer: start.odometer, clientId: start.clientID, at: start.at)
+            let response: LiveDayActionResponse = try await api.send(.post, "/admin/live-day/start", body: body)
+            LiveDayManager.shared.serverStarted(segmentID: start.clientID, response: response)
+            return nil
+
+        case .liveDaySwitch(let change):
+            let body = LiveDayStartRequest(
+                companyId: change.companyID, odometer: change.odometer, clientId: change.clientID, at: change.at)
+            let response: LiveDayActionResponse = try await api.send(.post, "/admin/live-day/switch", body: body)
+            LiveDayManager.shared.serverSwitched(endedSegmentID: change.endedSegmentID, newSegmentID: change.clientID,
+                                                 response: response)
+            return nil
+
+        case .liveDayEnd(let end):
+            let body = LiveDayEndRequest(odometer: end.odometer, at: end.at)
+            let response: LiveDayActionResponse = try await api.send(.post, "/admin/live-day/end", body: body)
+            LiveDayManager.shared.serverEnded(endedSegmentID: end.endedSegmentID, response: response)
+            return nil
+
+        case .liveDayExtend(let minutes):
+            let response: LiveDayActionResponse = try await api.send(
+                .post, "/admin/live-day/extend", body: LiveDayExtendRequest(minutes: minutes))
+            LiveDayManager.shared.serverExtended(response: response)
+            return nil
+
+        case .mileageConfirm(let confirm):
+            let tripID = try await tripID(for: confirm)
+            let body = MileageConfirmRequest(miles: confirm.miles, gpsMiles: confirm.gpsMiles)
+            let _: MileageTripResponse = try await api.send(.patch, "/mileage/\(tripID)", body: body)
+            LiveDayManager.shared.serverConfirmed(segmentID: confirm.segmentID)
+            return nil
+        }
+    }
+
+    /// The trip id for Confirm miles: from the switch or end response, or else looked up in the mileage log
+    /// by the segment's `client_id` (a retried switch or end answers `ended_trip: null`).
+    private func tripID(for confirm: MileageConfirmAction) async throws -> String {
+        if let id = confirm.tripID ?? LiveDayManager.shared.tripID(forSegment: confirm.segmentID) { return id }
+        let query = [URLQueryItem(name: "from", value: confirm.date), URLQueryItem(name: "to", value: confirm.date)]
+        let log: MileageSummary = try await api.send(.get, "/mileage", query: query)
+        if let trip = (log.trips ?? []).first(where: { $0.clientId == confirm.segmentID }) {
+            return trip.id
+        }
+        throw APIError.server(status: 404, message: "This trip isn't in the mileage log yet.")
+    }
+
+    private func complete(_ item: OutboxItem, delivery: Delivery?) {
+        items.removeAll { $0.id == item.id }
+        deleteFile(of: item)
+        save()
+        lastCompletedDeliveryID = item.deliveryID
+        completionTick += 1
+        if let delivery {
+            // Start or stop live location as tracking really turned on or off on the server.
+            LocationSharing.shared.deliveryChanged(overlay(delivery))
+        }
+        finish(item.id, with: .sent(delivery))
+    }
+
+    private func fail(_ item: OutboxItem, message: String, outcome: Outcome) {
+        if let index = items.firstIndex(where: { $0.id == item.id }) {
+            items[index].lastError = message
+            save()
+        }
+        finish(item.id, with: outcome)
+    }
+
+    private func block(_ item: OutboxItem, status: Int, message: String, error: APIError) {
+        if let index = items.firstIndex(where: { $0.id == item.id }) {
+            items[index].isBlocked = true
+            items[index].lastError = message
+            items[index].errorStatus = status
+            save()
+        }
+        finish(item.id, with: .rejected(error))
+    }
+
+    private func finish(_ id: UUID, with outcome: Outcome) {
+        if let waiter = waiters.removeValue(forKey: id) {
+            waiter.resume(returning: outcome)
+        } else if case .queued = outcome {
+            // Nobody is waiting; a "queued" result isn't worth remembering.
+        } else {
+            finished[id] = outcome
+            if finished.count > 50 { finished.removeAll() }
+        }
+    }
+
+    /// Every 30 seconds while anything is waiting (and not refused).
+    private func scheduleRetry() {
+        guard retryTask == nil, nextItem(skipping: []) != nil else { return }
+        retryTask = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(30))
+                guard let self, self.nextItem(skipping: []) != nil else { break }
+                if self.runTask == nil { self.process() }
+            }
+            self?.retryTask = nil
+        }
+    }
+
+    // MARK: - Background time
+
+    /// Keeps sending for a while after the phone is locked or another app is opened.
+    private func beginBackgroundTime() {
+        guard backgroundTask == .invalid else { return }
+        backgroundTask = UIApplication.shared.beginBackgroundTask(withName: "Outbox") { [weak self] in
+            self?.endBackgroundTime()
+        }
+    }
+
+    private func endBackgroundTime() {
+        guard backgroundTask != .invalid else { return }
+        UIApplication.shared.endBackgroundTask(backgroundTask)
+        backgroundTask = .invalid
+    }
+
+    // MARK: - Disk
+
+    private func insert(_ item: OutboxItem) {
+        items.append(item)
+        // Oldest first. A photo's time is when it was taken, which can be a little before other taps.
+        items.sort { $0.createdAt < $1.createdAt }
+        save()
+        process()
+    }
+
+    private func save() {
+        do {
+            try FileManager.default.createDirectory(at: Self.folder, withIntermediateDirectories: true)
+            try JSONEncoder().encode(items).write(to: Self.listFile, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+        } catch {
+            #if DEBUG
+            print("Outbox: couldn't save: \(error)")
+            #endif
+        }
+    }
+
+    private func load() {
+        guard let data = try? Data(contentsOf: Self.listFile),
+              let saved = try? JSONDecoder().decode([OutboxItem].self, from: data) else { return }
+        items = saved.sorted { $0.createdAt < $1.createdAt }
+    }
+
+    private func writeFile(_ data: Data, named name: String) throws {
+        try FileManager.default.createDirectory(at: Self.filesFolder, withIntermediateDirectories: true)
+        try data.write(to: fileURL(name), options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+    }
+
+    private func deleteFile(of item: OutboxItem) {
+        guard let name = item.fileName else { return }
+        try? FileManager.default.removeItem(at: fileURL(name))
+    }
+}
+#endif
