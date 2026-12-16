@@ -24,9 +24,15 @@ struct LoginView: View {
     @State private var showForgot = false
     @State private var showInvite = false
     @State private var showRequestAccess = false
+    /// Bumped after a login attempt that ended with a notice, so the screen scrolls to it and VoiceOver reads it.
+    @State private var noticeRevealTick = 0
     @FocusState private var focus: Field?
+    /// VoiceOver focus for the notice at the top (for example the customer app turning away the admin login).
+    @AccessibilityFocusState private var noticeFocused: Bool
 
     private enum Field { case email, password, code }
+
+    private static let noticeID = "loginNotice"
 
     private var trimmedCode: String { code.trimmingCharacters(in: .whitespacesAndNewlines) }
 
@@ -38,135 +44,146 @@ struct LoginView: View {
     var body: some View {
         ZStack {
             Brand.navy.ignoresSafeArea()
-            ScrollView {
-                VStack(spacing: 28) {
-                    Image("LaunchLogo")
-                        .resizable()
-                        .scaledToFit()
-                        .frame(maxWidth: 260)
-                        .padding(.top, 48)
-                        .accessibilityLabel("Contractorology. Build, Haul, Deliver.")
+            ScrollViewReader { scroller in
+                ScrollView {
+                    VStack(spacing: 28) {
+                        Image("LaunchLogo")
+                            .resizable()
+                            .scaledToFit()
+                            .frame(maxWidth: 260)
+                            .padding(.top, 48)
+                            .accessibilityLabel("Contractorology. Build, Haul, Deliver.")
 
-                    if let notice = session.signedOutNotice {
-                        Text(notice)
-                            .font(.subheadline)
-                            .foregroundStyle(Brand.navy)
-                            .padding(12)
-                            .frame(maxWidth: .infinity)
-                            .background(RoundedRectangle(cornerRadius: 10).fill(Brand.lime))
-                    }
-
-                    VStack(spacing: 14) {
-                        BrandTextField(title: "Email", text: $email)
-                            .textContentType(.username)
-                            .keyboardType(.emailAddress)
-                            .textInputAutocapitalization(.never)
-                            .autocorrectionDisabled()
-                            .focused($focus, equals: .email)
-                            .submitLabel(.next)
-                            .onSubmit { focus = .password }
-
-                        BrandTextField(title: "Password", text: $password, secure: true)
-                            .textContentType(.password)
-                            .focused($focus, equals: .password)
-                            .submitLabel(needsCode ? .next : .go)
-                            .onSubmit {
-                                if needsCode { focus = .code } else { Task { await logIn() } }
-                            }
-
-                        if needsCode {
-                            VStack(alignment: .leading, spacing: 6) {
-                                Text("Login code")
-                                    .font(.subheadline.weight(.semibold))
-                                    .foregroundStyle(.white)
-                                BrandTextField(title: "6 digit code", text: $code)
-                                    .accessibilityLabel("Login code")
-                                    .keyboardType(usingBackupCode ? .asciiCapable : .numberPad)
-                                    .textContentType(.oneTimeCode)
-                                    .textInputAutocapitalization(.never)
-                                    .autocorrectionDisabled()
-                                    .focused($focus, equals: .code)
-                                    .submitLabel(.go)
-                                    .onSubmit { Task { await logIn() } }
-                                Text("Open your authenticator app and type the 6 digit code for Contractorology Portal. Lost your phone? Type a backup code instead.")
-                                    .font(.footnote)
-                                    .foregroundStyle(Brand.steel)
-                                    .fixedSize(horizontal: false, vertical: true)
-                                Button(usingBackupCode ? "Use the 6 digit code" : "Use a backup code") {
-                                    usingBackupCode.toggle()
-                                    // The keyboard type only changes when the field gets focus again.
-                                    focus = nil
-                                    Task { @MainActor in focus = .code }
-                                }
-                                .font(.footnote.weight(.semibold))
-                                .foregroundStyle(Brand.lime)
-                            }
+                        if let notice = session.signedOutNotice {
+                            Text(notice)
+                                .font(.subheadline)
+                                .foregroundStyle(Brand.navy)
+                                .fixedSize(horizontal: false, vertical: true)
+                                .padding(12)
+                                .frame(maxWidth: .infinity)
+                                .background(RoundedRectangle(cornerRadius: 10).fill(Brand.lime))
+                                .id(Self.noticeID)
+                                .accessibilityFocused($noticeFocused)
+                                .accessibilityIdentifier("loginNotice")
                         }
 
-                        if let approvalMessage {
-                            VStack(alignment: .leading, spacing: 12) {
-                                Label(approvalMessage, systemImage: "lock.iphone")
-                                    .font(.subheadline)
-                                    .foregroundStyle(.white)
-                                    .fixedSize(horizontal: false, vertical: true)
-                                Button {
-                                    Task { await retryApproval() }
-                                } label: {
-                                    HStack {
-                                        if isWorking { ProgressView().tint(Brand.navy) }
-                                        Text("Try again")
+                        VStack(spacing: 14) {
+                            BrandTextField(title: "Email", text: $email)
+                                .textContentType(.username)
+                                .keyboardType(.emailAddress)
+                                .textInputAutocapitalization(.never)
+                                .autocorrectionDisabled()
+                                .focused($focus, equals: .email)
+                                .submitLabel(.next)
+                                .onSubmit { focus = .password }
+
+                            BrandTextField(title: "Password", text: $password, secure: true)
+                                .textContentType(.password)
+                                .focused($focus, equals: .password)
+                                .submitLabel(needsCode ? .next : .go)
+                                .onSubmit {
+                                    if needsCode { focus = .code } else { Task { await logIn() } }
+                                }
+
+                            if needsCode {
+                                VStack(alignment: .leading, spacing: 6) {
+                                    Text("Login code")
+                                        .font(.subheadline.weight(.semibold))
+                                        .foregroundStyle(.white)
+                                    BrandTextField(title: "6 digit code", text: $code)
+                                        .accessibilityLabel("Login code")
+                                        .keyboardType(usingBackupCode ? .asciiCapable : .numberPad)
+                                        .textContentType(.oneTimeCode)
+                                        .textInputAutocapitalization(.never)
+                                        .autocorrectionDisabled()
+                                        .focused($focus, equals: .code)
+                                        .submitLabel(.go)
+                                        .onSubmit { Task { await logIn() } }
+                                    Text("Open your authenticator app and type the 6 digit code for Contractorology Portal. Lost your phone? Type a backup code instead.")
+                                        .font(.footnote)
+                                        .foregroundStyle(Brand.steel)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                    Button(usingBackupCode ? "Use the 6 digit code" : "Use a backup code") {
+                                        usingBackupCode.toggle()
+                                        // The keyboard type only changes when the field gets focus again.
+                                        focus = nil
+                                        Task { @MainActor in focus = .code }
                                     }
+                                    .font(.footnote.weight(.semibold))
+                                    .foregroundStyle(Brand.lime)
                                 }
-                                .buttonStyle(LimeButtonStyle())
-                                .disabled(isWorking)
                             }
-                            .padding(14)
-                            .background(RoundedRectangle(cornerRadius: 12).strokeBorder(Brand.lime, lineWidth: 1.5))
-                        }
 
-                        Button {
-                            Task { await logIn() }
-                        } label: {
-                            HStack {
-                                if isWorking { ProgressView().tint(Brand.navy) }
-                                Text("Log in")
+                            if let approvalMessage {
+                                VStack(alignment: .leading, spacing: 12) {
+                                    Label(approvalMessage, systemImage: "lock.iphone")
+                                        .font(.subheadline)
+                                        .foregroundStyle(.white)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                    Button {
+                                        Task { await retryApproval() }
+                                    } label: {
+                                        HStack {
+                                            if isWorking { ProgressView().tint(Brand.navy) }
+                                            Text("Try again")
+                                        }
+                                    }
+                                    .buttonStyle(LimeButtonStyle())
+                                    .disabled(isWorking)
+                                }
+                                .padding(14)
+                                .background(RoundedRectangle(cornerRadius: 12).strokeBorder(Brand.lime, lineWidth: 1.5))
                             }
-                        }
-                        .buttonStyle(LimeButtonStyle())
-                        .disabled(!canSubmit)
-                        .padding(.top, 4)
 
-                        Button("Forgot password?") { showForgot = true }
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(.white)
+                            Button {
+                                Task { await logIn() }
+                            } label: {
+                                HStack {
+                                    if isWorking { ProgressView().tint(Brand.navy) }
+                                    Text("Log in")
+                                }
+                            }
+                            .buttonStyle(LimeButtonStyle())
+                            .disabled(!canSubmit)
                             .padding(.top, 4)
-                    }
 
-                    VStack(spacing: 6) {
-                        Text("New customer?")
-                            .font(.footnote)
-                            .foregroundStyle(Brand.steel)
-                        Button("Have an invite?") { showInvite = true }
-                            .font(.headline)
-                            .foregroundStyle(Brand.lime)
-                        HStack(spacing: 4) {
-                            Text("No invite yet?")
-                                .foregroundStyle(Brand.steel)
-                            Button("Request access") { showRequestAccess = true }
-                                .fontWeight(.semibold)
-                                .foregroundStyle(Brand.lime)
+                            Button("Forgot password?") { showForgot = true }
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(.white)
+                                .padding(.top, 4)
                         }
-                        .font(.footnote)
-                        .padding(.top, 6)
+
+                        VStack(spacing: 6) {
+                            Text("New customer?")
+                                .font(.footnote)
+                                .foregroundStyle(Brand.steel)
+                            Button("Have an invite?") { showInvite = true }
+                                .font(.headline)
+                                .foregroundStyle(Brand.lime)
+                            HStack(spacing: 4) {
+                                Text("No invite yet?")
+                                    .foregroundStyle(Brand.steel)
+                                Button("Request access") { showRequestAccess = true }
+                                    .fontWeight(.semibold)
+                                    .foregroundStyle(Brand.lime)
+                            }
+                            .font(.footnote)
+                            .padding(.top, 6)
+                        }
+                        .padding(.top, 8)
+                        .padding(.bottom, 32)
                     }
-                    .padding(.top, 8)
-                    .padding(.bottom, 32)
+                    .padding(.horizontal, 24)
+                    .frame(maxWidth: 480)
+                    .frame(maxWidth: .infinity)
                 }
-                .padding(.horizontal, 24)
-                .frame(maxWidth: 480)
-                .frame(maxWidth: .infinity)
+                .scrollDismissesKeyboard(.interactively)
+                .onAppear {
+                    // Already set when this screen opens (a saved login that was turned away, or a sign-out).
+                    if session.signedOutNotice != nil { revealNotice(scroller) }
+                }
+                .onChange(of: noticeRevealTick) { _, _ in revealNotice(scroller) }
             }
-            .scrollDismissesKeyboard(.interactively)
         }
         .preferredColorScheme(.dark)
         .onChange(of: email) {
@@ -197,6 +214,7 @@ struct LoginView: View {
         guard canSubmit else { return }
         isWorking = true
         defer { isWorking = false }
+        clearAdminNotice()
         let sentEmail = email.trimmingCharacters(in: .whitespacesAndNewlines)
         do {
             let response = try await session.api.login(
@@ -205,6 +223,7 @@ struct LoginView: View {
                 code: needsCode ? trimmedCode : nil
             )
             session.didAuthenticate(response)
+            noticeAfterLogin()
         } catch APIError.needsApproval(let message) {
             showApproval(message, email: sentEmail, password: password)
         } catch APIError.needsCode(let message) {
@@ -240,11 +259,13 @@ struct LoginView: View {
         guard let pendingApproval, !isWorking else { return }
         isWorking = true
         defer { isWorking = false }
+        clearAdminNotice()
         do {
             let response = try await session.api.login(email: pendingApproval.email, password: pendingApproval.password)
             approvalMessage = nil
             self.pendingApproval = nil
             session.didAuthenticate(response)
+            noticeAfterLogin()
         } catch APIError.needsApproval(let message) {
             // Still waiting for approval: show the server's latest text.
             approvalMessage = message
@@ -258,6 +279,38 @@ struct LoginView: View {
             // 429 with needs_approval (too many new device requests), a changed password and
             // everything else: show the server's text.
             errorMessage = userMessage(for: error)
+        }
+    }
+}
+
+extension LoginView {
+    /// A new login attempt replaces the "admin build" notice from the last one. (Other notices, such as
+    /// "You've been signed out", stay until a login works, as before.)
+    fileprivate func clearAdminNotice() {
+        #if !ADMIN
+        if session.signedOutNotice == AppSession.adminNotAllowedNotice {
+            session.signedOutNotice = nil
+        }
+        #endif
+    }
+
+    /// The login worked but the session turned it away (the admin account in the customer app): show why.
+    fileprivate func noticeAfterLogin() {
+        guard session.signedOutNotice != nil else { return }
+        noticeRevealTick += 1
+    }
+
+    /// Puts the notice on screen: closes the keyboard, scrolls to the top, and moves VoiceOver to it
+    /// (with an announcement too, for when VoiceOver focus can't move).
+    fileprivate func revealNotice(_ scroller: ScrollViewProxy) {
+        guard let notice = session.signedOutNotice else { return }
+        focus = nil
+        Task { @MainActor in
+            // Let the keyboard start closing and the notice lay out before scrolling and focusing.
+            try? await Task.sleep(for: .milliseconds(350))
+            withAnimation { scroller.scrollTo(Self.noticeID, anchor: .top) }
+            noticeFocused = true
+            AccessibilityNotification.Announcement(notice).post()
         }
     }
 }
