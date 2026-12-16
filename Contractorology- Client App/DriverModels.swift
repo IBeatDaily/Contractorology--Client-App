@@ -281,5 +281,313 @@ extension Fmt {
         guard let value else { return "" }
         return value.formatted(.number.precision(.fractionLength(0...1)).grouping(.never).locale(usLocale))
     }
+
+    /// "$140" for whole dollars, "$142.50" otherwise. Nil when there's no price.
+    static func price(_ value: Double?) -> String? {
+        guard let value else { return nil }
+        let isWhole = value.rounded() == value
+        return value.formatted(.currency(code: "USD").precision(.fractionLength(isWhole ? 0 : 2)).locale(usLocale))
+    }
+
+    /// Always two decimals: "$1,750.00" (invoices).
+    static func invoiceMoney(_ value: Double?) -> String {
+        (value ?? 0).formatted(.currency(code: "USD").precision(.fractionLength(2)).locale(usLocale))
+    }
+
+    /// "Dec 11, 6:10 AM" from an ISO timestamp (adds the year when it isn't this year).
+    static func timestamp(_ iso: String?) -> String? {
+        guard let date = parseISO(iso) else { return nil }
+        let sameYear = Calendar.current.isDate(date, equalTo: .now, toGranularity: .year)
+        let style: Date.FormatStyle = sameYear
+            ? .dateTime.month(.abbreviated).day().hour().minute()
+            : .dateTime.month(.abbreviated).day().year().hour().minute()
+        return date.formatted(style)
+    }
+
+    /// "Today", "Tomorrow", or "Mon, Dec 14", then the window: "Mon, Dec 14 · before 10am".
+    static func requested(_ delivery: Delivery) -> String? {
+        var parts: [String] = []
+        if let day = parseYMD(delivery.requestedDate) {
+            let calendar = Calendar.current
+            if calendar.isDateInToday(day) {
+                parts.append("Today")
+            } else if calendar.isDateInTomorrow(day) {
+                parts.append("Tomorrow")
+            } else if calendar.isDateInYesterday(day) {
+                parts.append("Yesterday")
+            } else {
+                parts.append(day.formatted(.dateTime.weekday(.abbreviated).month(.abbreviated).day()))
+            }
+        }
+        if let window = delivery.requestedWindow?.nilIfBlank {
+            parts.append(window)
+        }
+        return parts.isEmpty ? nil : parts.joined(separator: " · ")
+    }
+
+    /// Load type and miles: "Pipe rack · 12.4 mi".
+    static func load(_ delivery: Delivery) -> String? {
+        let label = delivery.loadTypeLabel?.nilIfBlank ?? delivery.loadType.flatMap { LoadType(rawValue: $0)?.label }
+        let parts = [label, delivery.miles.map { miles($0) }].compactMap { $0 }
+        return parts.isEmpty ? nil : parts.joined(separator: " · ")
+    }
+}
+
+// MARK: - Driver views of the shared models
+
+extension DeliveryStatus {
+    /// The statuses an admin can set by hand (never `.unknown`).
+    static let settable: [DeliveryStatus] = [.new, .accepted, .pickedUp, .delivered, .cancelled]
+
+    /// The next step in the normal flow, or nil when the job is finished.
+    var next: DeliveryStatus? {
+        switch self {
+        case .new: .accepted
+        case .accepted: .pickedUp
+        case .pickedUp: .delivered
+        case .delivered, .cancelled, .unknown: nil
+        }
+    }
+
+    var isActive: Bool { self == .new || self == .accepted || self == .pickedUp }
+}
+
+extension Delivery {
+    var isRush: Bool { rush ?? false }
+    var isAfterHours: Bool { afterHours ?? false }
+    var isSignatureRequired: Bool { signatureRequired ?? false }
+    var isSigned: Bool { hasSignature ?? false }
+    /// A signature was asked for and hasn't been captured yet.
+    var needsSignature: Bool { isSignatureRequired && !isSigned }
+    /// Day rate customers go on the weekly invoice instead of a per delivery one.
+    var isDayRate: Bool { companyBilling == "day_rate" }
+    /// `final_price` if set, otherwise `price_estimate`.
+    var displayPrice: Double? { finalPrice ?? priceEstimate }
+    /// "#1234" without grouping.
+    var numberLabel: String { number.map { "#\($0)" } ?? "Delivery" }
+
+    /// The server uses the same signature URL after a redo, so the signing time is added to load the
+    /// new image instead of a cached one (the server ignores the query).
+    var signatureImagePath: String? {
+        guard isSigned, let signatureUrl = signatureUrl?.nilIfBlank else { return nil }
+        guard let signedAt = Fmt.parseISO(signedAt) else { return signatureUrl }
+        return "\(signatureUrl)?v=\(Int(signedAt.timeIntervalSince1970))"
+    }
+}
+
+extension PhotoKind {
+    /// Default for new photos: Pickup until the load is picked up, Drop off after that.
+    static func defaultKind(for status: DeliveryStatus) -> PhotoKind {
+        switch status {
+        case .new, .accepted, .unknown: .pickup
+        case .pickedUp, .delivered, .cancelled: .delivery
+        }
+    }
+}
+
+extension DeliveryPhoto {
+    /// The photo's kind, treating anything unexpected as Other.
+    var photoKind: PhotoKind { kind.flatMap(PhotoKind.init(rawValue:)) ?? .other }
+}
+
+extension InvoiceStatus {
+    var label: String {
+        switch self {
+        case .draft: "Draft"
+        case .sent: "Sent"
+        case .paid: "Paid"
+        case .void: "Void"
+        case .unknown: "Unknown"
+        }
+    }
+
+    /// True once the invoice has gone out (so Send becomes "Send again").
+    var wasSent: Bool { self == .sent || self == .paid }
+}
+
+extension DeliveryInvoiceSummary {
+    var statusKind: InvoiceStatus { InvoiceStatus(rawValue: status ?? "") ?? .unknown }
+    /// The invoice can't be sent yet: no price, or a $0 total.
+    var lacksPrice: Bool { needsPrice == true || (total ?? 0) <= 0 }
+}
+
+extension Invoice {
+    var lacksPrice: Bool { needsPrice == true || (total ?? 0) <= 0 }
+
+    /// The server's file name, or the same pattern if it's missing.
+    var pdfFilename: String {
+        if let filename = filename?.nilIfBlank { return filename }
+        return "Invoice-\(number.map(String.init) ?? id).pdf"
+    }
+
+    /// "1005", or the id when the number is missing.
+    var numberLabel: String { number.map(String.init) ?? id }
+}
+
+// MARK: - Delivery edits and invoices (request and response bodies)
+
+/// `GET /deliveries` → `{ "deliveries": [...] }`
+nonisolated struct DeliveriesResponse: Decodable, Sendable {
+    let deliveries: [Delivery]
+}
+
+/// `PATCH /deliveries/{id}` with `{ "driver_notes": "..." }`, or `null` to clear them.
+nonisolated struct DriverNotesPatch: Encodable, Sendable {
+    let driverNotes: String?
+
+    private enum CodingKeys: String, CodingKey { case driverNotes = "driver_notes" }
+
+    func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(driverNotes, forKey: .driverNotes)
+    }
+}
+
+/// `PATCH /deliveries/{id}` with `{ "final_price": 150 }`, or `null` to clear it.
+nonisolated struct FinalPricePatch: Encodable, Sendable {
+    let finalPrice: Double?
+
+    private enum CodingKeys: String, CodingKey { case finalPrice = "final_price" }
+
+    func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(finalPrice, forKey: .finalPrice)
+    }
+}
+
+/// Encodes as `{}`.
+nonisolated struct EmptyBody: Encodable, Sendable {}
+
+/// `POST /deliveries/{id}/invoice` reply.
+nonisolated struct CreateInvoiceResponse: Decodable, Sendable {
+    let invoice: Invoice
+    let created: Bool?
+}
+
+// MARK: - Mileage log edits
+
+/// Body for `POST /mileage` when a day is added by hand on the Mileage screen.
+nonisolated struct ManualTripRequest: Encodable, Sendable {
+    let clientId: String
+    let date: String
+    let miles: Double?
+    let startOdometer: Double?
+    let endOdometer: Double?
+    let purpose: String?
+    let companyId: String?
+    let notes: String?
+    let source = "manual"
+}
+
+/// Body for `PATCH /mileage/{id}`. Every field is always sent, with `null` to clear it.
+nonisolated struct TripPatch: Encodable, Sendable {
+    let date: String
+    let miles: Double?
+    let startOdometer: Double?
+    let endOdometer: Double?
+    let purpose: String?
+    let companyId: String?
+    let notes: String?
+
+    private enum CodingKeys: String, CodingKey {
+        case date, miles, purpose, notes
+        case startOdometer = "start_odometer"
+        case endOdometer = "end_odometer"
+        case companyId = "company_id"
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(date, forKey: .date)
+        try container.encode(miles, forKey: .miles)
+        try container.encode(startOdometer, forKey: .startOdometer)
+        try container.encode(endOdometer, forKey: .endOdometer)
+        try container.encode(purpose, forKey: .purpose)
+        try container.encode(companyId, forKey: .companyId)
+        try container.encode(notes, forKey: .notes)
+    }
+}
+
+extension MileageTrip {
+    /// Ending minus starting odometer, when both readings are there.
+    var odometerMiles: Double? {
+        guard let startOdometer, let endOdometer else { return nil }
+        return LiveDayManager.roundTenth(endOdometer - startOdometer)
+    }
+
+    var isConfirmed: Bool { confirmedAt?.nilIfBlank != nil }
+
+    /// A work day segment from the app whose miles haven't been confirmed. Days added by hand are
+    /// confirmed by the server right away.
+    var needsConfirming: Bool { !isConfirmed && source == "app_gps" && endedAt?.nilIfBlank != nil }
+}
+
+// MARK: - Test notification
+
+/// Response of `POST /admin/test-notification`: Apple's reply for each device, plus the email result.
+nonisolated struct TestNotificationResult: Decodable, Sendable {
+    nonisolated struct Push: Decodable, Sendable {
+        let skipped: String?
+        let error: String?
+        let devices: [Device]?
+    }
+
+    nonisolated struct Device: Decodable, Sendable {
+        let device: String?
+        let environment: String?
+        let status: Int?
+        let reason: String?
+        let error: String?
+    }
+
+    nonisolated struct Email: Decodable, Sendable {
+        let sent: Bool?
+        let skipped: String?
+        let error: String?
+    }
+
+    let push: Push?
+    let email: Email?
+
+    /// One line per device, plus the email. `thisDevicePrefix` is the start of this phone's token, which
+    /// is how the server names devices.
+    func summary(thisDevicePrefix: String?) -> [String] {
+        var lines: [String] = []
+
+        if let push {
+            if let skipped = push.skipped {
+                lines.append("Push: skipped (\(skipped)).")
+            } else if let error = push.error {
+                lines.append("Push failed: \(error)")
+            } else if let devices = push.devices {
+                if devices.isEmpty { lines.append("Push: no devices are registered.") }
+                for device in devices {
+                    let isThisPhone = device.device != nil && device.device == thisDevicePrefix
+                    let name = isThisPhone ? "This iPhone" : "Device \(device.device ?? "?")…"
+                    let env = device.environment.map { " (\($0))" } ?? ""
+                    if let error = device.error {
+                        lines.append("\(name)\(env): failed, \(error)")
+                    } else if device.status == 200 {
+                        lines.append("\(name)\(env): sent. Apple accepted it.")
+                    } else {
+                        let reason = device.reason.map { ", \($0)" } ?? ""
+                        lines.append("\(name)\(env): Apple refused it (\(device.status.map(String.init) ?? "?")\(reason)).")
+                    }
+                }
+            }
+        }
+
+        if let email {
+            if email.sent == true {
+                lines.append("Email: sent.")
+            } else if let skipped = email.skipped {
+                lines.append("Email: skipped (\(skipped)).")
+            } else if let error = email.error {
+                lines.append("Email failed: \(error)")
+            }
+        }
+
+        return lines.isEmpty ? ["The server didn't report any results."] : lines
+    }
 }
 #endif

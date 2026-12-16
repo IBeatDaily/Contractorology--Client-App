@@ -460,8 +460,30 @@ struct EndDaySheet: View {
 
 // MARK: - Confirm miles
 
+/// Confirm miles for a finished work day segment (from the work day bar), or for a day in the mileage log
+/// that came from the work day but was never confirmed. Shows both odometer readings, the odometer miles
+/// and the GPS miles; saving goes through the outbox.
 struct ConfirmMilesSheet: View {
-    let segmentID: String
+    /// What's being confirmed: a segment still on this phone, or a trip from the mileage log.
+    private enum Source {
+        case segment(String)
+        case trip(MileageTrip)
+    }
+
+    /// The numbers shown on the sheet, from either source.
+    private struct Values {
+        let id: String
+        let title: String
+        let startOdometer: Double?
+        let endOdometer: Double?
+        let odometerMiles: Double?
+        let gpsMiles: Double
+    }
+
+    private let source: Source
+    /// The trip's title (customer and date). Segments have their own.
+    private var title: String?
+    private let onSaved: (() -> Void)?
 
     @Environment(\.dismiss) private var dismiss
     @State private var choice = Choice.odometer
@@ -472,37 +494,75 @@ struct ConfirmMilesSheet: View {
     private enum Choice { case odometer, gps, typed }
 
     private var manager: LiveDayManager { .shared }
-    private var segment: LiveDayManager.Segment? { manager.segment(id: segmentID) }
+
+    init(segmentID: String) {
+        source = .segment(segmentID)
+        onSaved = nil
+    }
+
+    /// From the Mileage screen. `title` names the day (customer and date).
+    init(trip: MileageTrip, title: String, onSaved: @escaping () -> Void) {
+        source = .trip(trip)
+        self.title = title
+        self.onSaved = onSaved
+    }
+
+    private var values: Values? {
+        switch source {
+        case .segment(let id):
+            guard let segment = manager.segment(id: id) else { return nil }
+            return Values(
+                id: segment.id, title: segment.title,
+                startOdometer: segment.startOdometer, endOdometer: segment.endOdometer,
+                odometerMiles: segment.odometerMiles, gpsMiles: segment.gpsMiles)
+        case .trip(let trip):
+            return Values(
+                id: trip.id, title: title ?? "Confirm miles",
+                startOdometer: trip.startOdometer, endOdometer: trip.endOdometer,
+                odometerMiles: trip.odometerMiles, gpsMiles: trip.gpsMiles ?? 0)
+        }
+    }
 
     var body: some View {
         NavigationStack {
             Group {
-                if let segment {
-                    form(segment)
+                if let values {
+                    form(values)
                 } else {
                     ContentUnavailableView("Miles already confirmed", systemImage: "checkmark.circle")
                 }
             }
-            .navigationTitle(segment?.title ?? "Confirm miles")
+            .navigationTitle(values?.title ?? "Confirm miles")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("Later") { dismiss() }
                 }
             }
+            .onAppear {
+                // No odometer miles to pick (a reading is missing): start on GPS.
+                if values?.odometerMiles == nil { choice = .gps }
+            }
         }
     }
 
-    private func form(_ segment: LiveDayManager.Segment) -> some View {
+    private func form(_ values: Values) -> some View {
         Form {
+            Section("Odometer") {
+                LabeledContent("Start", value: odometerText(values.startOdometer))
+                LabeledContent("End", value: odometerText(values.endOdometer))
+            }
+
             Section {
                 HStack(spacing: 12) {
-                    ChoiceCard(label: "Odometer", miles: segment.odometerMiles ?? 0, isSelected: choice == .odometer) {
-                        choice = .odometer
-                        typedFocused = false
+                    if let odometerMiles = values.odometerMiles {
+                        ChoiceCard(label: "Odometer", miles: odometerMiles, isSelected: choice == .odometer) {
+                            choice = .odometer
+                            typedFocused = false
+                        }
+                        .accessibilityIdentifier("odometerMilesChoice")
                     }
-                    .accessibilityIdentifier("odometerMilesChoice")
-                    ChoiceCard(label: "GPS", miles: segment.gpsMiles, isSelected: choice == .gps) {
+                    ChoiceCard(label: "GPS", miles: values.gpsMiles, isSelected: choice == .gps) {
                         choice = .gps
                         typedFocused = false
                     }
@@ -511,8 +571,8 @@ struct ConfirmMilesSheet: View {
                 .listRowInsets(EdgeInsets())
                 .listRowBackground(Color.clear)
             } footer: {
-                if let end = segment.endOdometer {
-                    Text("Odometer \(Fmt.editable(segment.startOdometer)) to \(Fmt.editable(end)).")
+                if let start = values.startOdometer, let end = values.endOdometer {
+                    Text("Odometer \(Fmt.editable(start)) to \(Fmt.editable(end)).")
                 }
             }
 
@@ -543,7 +603,7 @@ struct ConfirmMilesSheet: View {
 
             Section {
                 Button {
-                    save(segment)
+                    save(values)
                 } label: {
                     Label("Save miles", systemImage: "checkmark")
                 }
@@ -557,14 +617,19 @@ struct ConfirmMilesSheet: View {
         }
     }
 
-    private func save(_ segment: LiveDayManager.Segment) {
+    private func odometerText(_ value: Double?) -> String {
+        guard let value else { return "Not entered" }
+        return value.formatted(.number.precision(.fractionLength(0...1)).locale(Locale(identifier: "en_US")))
+    }
+
+    private func save(_ values: Values) {
         error = nil
         let miles: Double
         switch choice {
         case .odometer:
-            miles = segment.odometerMiles ?? 0
+            miles = values.odometerMiles ?? 0
         case .gps:
-            miles = segment.gpsMiles
+            miles = values.gpsMiles
         case .typed:
             guard let value = Fmt.number(from: typed), value >= 0 else {
                 error = "Type the miles like 140."
@@ -577,7 +642,21 @@ struct ConfirmMilesSheet: View {
             error = "\(Fmt.editable(miles)) miles is more than one trip can have. Check the odometer readings or type the miles."
             return
         }
-        manager.confirm(segmentID: segment.id, miles: miles)
+        switch source {
+        case .segment(let id):
+            manager.confirm(segmentID: id, miles: miles)
+        case .trip(let trip):
+            if let clientID = trip.clientId, manager.segment(id: clientID) != nil {
+                // Still on this phone as a segment: confirm it there so the work day bar clears too.
+                manager.confirm(segmentID: clientID, miles: miles)
+            } else {
+                let action = MileageConfirmAction(
+                    segmentID: trip.clientId ?? trip.id, tripID: trip.id, date: trip.date,
+                    miles: LiveDayManager.roundTenth(miles), gpsMiles: trip.gpsMiles ?? 0)
+                Outbox.shared.enqueue(.mileageConfirm(action), deliveryID: nil, deliveryNumber: nil)
+            }
+        }
+        onSaved?()
         dismiss()
     }
 }

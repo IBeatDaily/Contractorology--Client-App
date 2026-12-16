@@ -95,7 +95,8 @@ nonisolated struct DeliveryInvoiceSummary: Codable, Hashable, Sendable {
 nonisolated struct Delivery: Codable, Identifiable, Hashable, Sendable {
     let id: String
     let number: Int?
-    // `var` so the admin build's outbox can show queued status, tracking and signature changes right away.
+    // `var` so the admin build's outbox can show queued status, tracking, signature, driver notes and
+    // final price changes right away.
     var status: String?
     var statusLabel: String?
     let companyId: String?
@@ -120,7 +121,7 @@ nonisolated struct Delivery: Codable, Identifiable, Hashable, Sendable {
     let signatureUrl: String?
     var receivedBy: String?
     var signedAt: String?
-    let driverNotes: String?
+    var driverNotes: String?
     let photoCount: Int?
     let loadType: String?
     let loadTypeLabel: String?
@@ -135,7 +136,7 @@ nonisolated struct Delivery: Codable, Identifiable, Hashable, Sendable {
     let extraStops: Int?
     let showPrice: Bool?
     let priceEstimate: Double?
-    let finalPrice: Double?
+    var finalPrice: Double?
     let companyBilling: String?
     let invoice: DeliveryInvoiceSummary?
     let shareUrl: String?
@@ -1114,17 +1115,6 @@ final class APIClient {
 
     func deleteAdminInvite(code: String) async throws {
         _ = try await data("DELETE", "/admin/invites/\(code)")
-    }
-
-    /// Returns the server's reply as readable text.
-    func sendTestNotification() async throws -> String {
-        let (data, _) = try await self.data("POST", "/admin/test-notification")
-        if let object = try? JSONSerialization.jsonObject(with: data),
-           let pretty = try? JSONSerialization.data(withJSONObject: object, options: [.prettyPrinted, .sortedKeys]),
-           let text = String(data: pretty, encoding: .utf8) {
-            return text
-        }
-        return String(data: data, encoding: .utf8) ?? "Sent."
     }
 
     // MARK: Admin: invoices

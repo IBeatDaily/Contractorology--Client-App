@@ -21,7 +21,15 @@ extension View {
     func appDestinations(isAdmin: Bool) -> some View {
         self
             .navigationDestination(for: DeliveryRoute.self) { route in
+                #if ADMIN
+                if isAdmin {
+                    AdminDeliveryDestination(id: route.id)
+                } else {
+                    DeliveryDetailView(deliveryId: route.id, isAdmin: false)
+                }
+                #else
                 DeliveryDetailView(deliveryId: route.id, isAdmin: isAdmin)
+                #endif
             }
             #if ADMIN
             .navigationDestination(for: InvoiceRoute.self) { route in
@@ -63,7 +71,7 @@ struct CustomerTabView: View {
     var body: some View {
         TabView(selection: $tab) {
             NavigationStack(path: $deliveriesPath) {
-                DeliveriesListView(isAdmin: false)
+                DeliveriesListView()
                     .appDestinations(isAdmin: false)
             }
             .tabItem { Label("Deliveries", systemImage: "shippingbox") }
@@ -108,15 +116,16 @@ struct AdminTabView: View {
 
     private enum Tab: Hashable { case deliveries, customers, invoices, more }
 
-    @State private var newCount = 0
     @State private var tab: Tab = .deliveries
     /// The Deliveries stack, so a tapped notification can open its delivery.
     @State private var deliveriesPath = NavigationPath()
+    /// The jobs list, shared with every delivery screen so changes show in the list right away.
+    @State private var jobs = JobsListModel()
 
     var body: some View {
         TabView(selection: $tab) {
             NavigationStack(path: $deliveriesPath) {
-                DeliveriesListView(isAdmin: true, newCount: $newCount) { deliveryID in
+                AdminJobsListView { deliveryID in
                     // A tapped notification: show the Deliveries tab with that delivery (or just the list).
                     tab = .deliveries
                     var path = NavigationPath()
@@ -126,7 +135,7 @@ struct AdminTabView: View {
                 .appDestinations(isAdmin: true)
             }
             .tabItem { Label("Deliveries", systemImage: "shippingbox") }
-            .badge(newCount)
+            .badge(jobs.newCount)
             .tag(Tab.deliveries)
 
             NavigationStack {
@@ -151,6 +160,7 @@ struct AdminTabView: View {
             .badge(Outbox.shared.blockedCount)
             .tag(Tab.more)
         }
+        .environment(jobs)
         // Keep the cached client list and invite requests fresh: on launch and whenever the app
         // comes back to the foreground.
         .task { await refreshShared() }

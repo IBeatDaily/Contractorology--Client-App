@@ -124,6 +124,16 @@ final class PushManager {
         registrationError = nil
     }
 
+    /// `POST /admin/test-notification`: a test push to every registered device and a test email. Returns
+    /// one readable line per device (Apple's answer) plus the email result.
+    func sendTestNotification() async throws -> [String] {
+        let (data, _) = try await api.data("POST", "/admin/test-notification")
+        guard let result = try? APIClient.typedDecoder.decode(TestNotificationResult.self, from: data) else {
+            return [String(decoding: data, as: UTF8.self)]
+        }
+        return result.summary(thisDevicePrefix: deviceToken.map { String($0.prefix(8)) })
+    }
+
     // MARK: - Incoming notifications
 
     /// A notification arrived while the app was open.

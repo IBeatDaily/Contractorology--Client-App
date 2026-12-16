@@ -26,6 +26,14 @@ final class ImageLoader {
         cache.object(forKey: path as NSString)
     }
 
+    #if ADMIN
+    /// Forgets one image (a photo that was just deleted).
+    func remove(path: String?) {
+        guard let path else { return }
+        cache.removeObject(forKey: path as NSString)
+    }
+    #endif
+
     func image(for path: String) async throws -> UIImage {
         if let image = cached(path) { return image }
         if let task = inFlight[path] { return try await task.value }

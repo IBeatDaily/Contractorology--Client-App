@@ -47,6 +47,10 @@ nonisolated enum OutboxAction: Codable, Sendable {
     case tracking(on: Bool)
     case photo(OutboxPhotoAction)
     case signature(OutboxSignatureAction)
+    /// `PATCH /deliveries/{id}` with `driver_notes` (nil clears them).
+    case driverNotes(String?)
+    /// `PATCH /deliveries/{id}` with `final_price` (nil clears it). The server redoes a draft invoice.
+    case finalPrice(Double?)
     case mileage(MileageUpload)
     /// Work day: Start day, Switch, End day, Keep going, and Confirm miles. All in one lane, in order.
     case liveDayStart(LiveDayStartAction)
@@ -108,6 +112,10 @@ nonisolated struct OutboxItem: Codable, Identifiable, Sendable {
             return "\(photo.kind.label) photo"
         case .signature(let signature):
             return "Signature (\(signature.signerName))"
+        case .driverNotes(let notes):
+            return notes == nil ? "Clear driver notes" : "Driver notes"
+        case .finalPrice(let price):
+            return price.flatMap { Fmt.price($0) }.map { "Final price \($0)" } ?? "Clear final price"
         case .mileage(let upload):
             let day = Fmt.day(upload.date) ?? upload.date
             return upload.endedAt == nil ? "Mileage for \(day) (day running)" : "Mileage for \(day)"
@@ -134,7 +142,8 @@ nonisolated struct OutboxItem: Codable, Identifiable, Sendable {
 
 // MARK: - Outbox
 
-/// Every change the driver makes (status, Start/Stop driving, photos, signatures, mileage) goes here
+/// Every change the driver makes (status, Start/Stop driving, photos, signatures, driver notes, final price,
+/// mileage) goes here
 /// first and is sent from here, so nothing is lost when there's no signal.
 ///
 /// - Saved in `Application Support/Outbox` (a JSON list plus the photo and signature JPEGs).
@@ -253,6 +262,10 @@ final class Outbox {
                 result.hasSignature = true
                 result.receivedBy = signature.signerName
                 result.signedAt = APIClient.isoString(from: signature.signedAt)
+            case .driverNotes(let notes):
+                result.driverNotes = notes
+            case .finalPrice(let price):
+                result.finalPrice = price
             default:
                 break
             }
@@ -513,6 +526,16 @@ final class Outbox {
             form.addField("lng", signature.lng.map { String($0) })
             form.addField("signed_at", APIClient.isoString(from: signature.signedAt))
             let response: DeliveryResponse = try await api.upload("/deliveries/\(deliveryID)/signature", form: form)
+            return response.delivery
+
+        case .driverNotes(let notes):
+            let response: DeliveryResponse = try await api.send(
+                .patch, "/deliveries/\(deliveryID)", body: DriverNotesPatch(driverNotes: notes))
+            return response.delivery
+
+        case .finalPrice(let price):
+            let response: DeliveryResponse = try await api.send(
+                .patch, "/deliveries/\(deliveryID)", body: FinalPricePatch(finalPrice: price))
             return response.delivery
 
         case .mileage(let upload):

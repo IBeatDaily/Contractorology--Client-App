@@ -87,12 +87,14 @@ struct AccountView: View {
             }
             .brandRow()
 
-            Section {
-                Toggle("Require Face ID", isOn: $requireFaceID)
-            } footer: {
-                Text("Locks the app when you open it and after 5 minutes away. Your passcode works too.")
+            #if ADMIN
+            // The admin's Require Face ID toggle is under More (same setting).
+            if !isAdmin {
+                faceIDSection
             }
-            .brandRow()
+            #else
+            faceIDSection
+            #endif
 
             #if ADMIN
             if isAdmin {
@@ -178,6 +180,15 @@ struct AccountView: View {
         } message: {
             Text("To delete your account, email \(Contact.deleteEmail) and it will be removed within 2 business days.")
         }
+    }
+
+    private var faceIDSection: some View {
+        Section {
+            Toggle("Require Face ID", isOn: $requireFaceID)
+        } footer: {
+            Text("Locks the app when you open it and after 5 minutes away. Your passcode works too.")
+        }
+        .brandRow()
     }
 
     private static var appVersion: String {
