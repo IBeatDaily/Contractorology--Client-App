@@ -41,6 +41,54 @@ nonisolated struct OutboxSignatureAction: Codable, Sendable {
     let fileName: String
 }
 
+/// `POST /invoices` for an invoice made in the app. The JSON body is kept exactly as built (the invoice
+/// app's line format). `client_ref` makes a retry return the invoice already made.
+nonisolated struct OutboxInvoiceCreate: Codable, Sendable {
+    var clientRef: String
+    var body: Data
+}
+
+/// `PATCH /invoices/{id}`. `invoiceID` is nil while the invoice's own create is still waiting; the id is
+/// then found by `client_ref` once the portal has it.
+nonisolated struct OutboxInvoicePatch: Codable, Sendable {
+    var invoiceID: String?
+    var clientRef: String?
+    var body: Data
+    /// "Invoice #1005" for the outbox list.
+    var label: String
+}
+
+/// `POST /expenses` with a `client_ref` made on the phone.
+nonisolated struct OutboxExpenseCreate: Codable, Sendable {
+    var clientRef: String
+    var body: Data
+    /// The expense's description, for the outbox list.
+    var label: String
+}
+
+/// Which expense a change is for: the portal's id, or the `client_ref` of one still waiting to be saved.
+nonisolated struct OutboxExpenseTarget: Codable, Hashable, Sendable {
+    var expenseID: String?
+    var clientRef: String?
+    var label: String
+}
+
+/// `PATCH /expenses/{id}`.
+nonisolated struct OutboxExpensePatch: Codable, Sendable {
+    var target: OutboxExpenseTarget
+    var body: Data
+}
+
+/// `PUT /expenses/{id}/receipt` with the file as the body. The file stays on disk until the portal has it.
+nonisolated struct OutboxExpenseReceipt: Codable, Sendable {
+    var target: OutboxExpenseTarget
+    /// The file in the outbox folder.
+    var fileName: String
+    /// The name the portal shows, like `Scan-2026-12-14.pdf`.
+    var name: String
+    var contentType: String
+}
+
 nonisolated enum OutboxAction: Codable, Sendable {
     case status(OutboxStatusAction)
     /// Start driving (`true`) or Stop sharing (`false`).
@@ -58,6 +106,40 @@ nonisolated enum OutboxAction: Codable, Sendable {
     case liveDayEnd(LiveDayEndAction)
     case liveDayExtend(minutes: Int)
     case mileageConfirm(MileageConfirmAction)
+    /// Invoices (all in one lane, so an edit never goes before the invoice it changes).
+    case invoiceCreate(OutboxInvoiceCreate)
+    case invoicePatch(OutboxInvoicePatch)
+    /// Expenses and receipts (one lane, in order).
+    case expenseCreate(OutboxExpenseCreate)
+    case expensePatch(OutboxExpensePatch)
+    case expenseReceipt(OutboxExpenseReceipt)
+    case expenseReceiptDelete(OutboxExpenseTarget)
+    case expenseDelete(OutboxExpenseTarget)
+    case expenseRestore(OutboxExpenseTarget)
+    /// `PATCH /admin/app-settings` (rates, setup fee balance) and `PATCH /admin/invoice-settings` (business).
+    case appSettings(Data)
+    case invoiceSettings(Data)
+
+    var isInvoice: Bool {
+        switch self {
+        case .invoiceCreate, .invoicePatch: true
+        default: false
+        }
+    }
+
+    var isExpense: Bool {
+        switch self {
+        case .expenseCreate, .expensePatch, .expenseReceipt, .expenseReceiptDelete, .expenseDelete, .expenseRestore: true
+        default: false
+        }
+    }
+
+    var isSettings: Bool {
+        switch self {
+        case .appSettings, .invoiceSettings: true
+        default: false
+        }
+    }
 
     var isLiveDay: Bool {
         switch self {
@@ -84,13 +166,21 @@ nonisolated struct OutboxItem: Codable, Identifiable, Sendable {
     var errorStatus: Int?
 
     /// Items in the same lane are sent strictly in order; lanes don't wait for each other.
-    var lane: String { deliveryID ?? (action.isLiveDay ? "liveDay" : "mileage") }
+    var lane: String {
+        if let deliveryID { return deliveryID }
+        if action.isLiveDay { return "liveDay" }
+        if action.isInvoice { return "invoices" }
+        if action.isExpense { return "expenses" }
+        if action.isSettings { return "settings" }
+        return "mileage"
+    }
 
     /// The file this item keeps on disk, if any.
     var fileName: String? {
         switch action {
         case .photo(let photo): photo.fileName
         case .signature(let signature): signature.fileName
+        case .expenseReceipt(let receipt): receipt.fileName
         default: nil
         }
     }
@@ -129,11 +219,43 @@ nonisolated struct OutboxItem: Codable, Identifiable, Sendable {
             return "Keep sharing \(minutes) more minutes"
         case .mileageConfirm(let confirm):
             return "Confirm \(Fmt.milesOneDecimal(confirm.miles)) for \(Fmt.day(confirm.date) ?? confirm.date)"
+        case .invoiceCreate(let create):
+            let total = (JSONData.decode(create.body)["lines"] as? [JSONBody] ?? [])
+                .reduce(0.0) { $0 + (($1["amount"] as? Double) ?? 0) }
+            return "New invoice (\(Fmt.invoiceMoney(total)))"
+        case .invoicePatch(let patch):
+            switch JSONData.decode(patch.body)["status"] as? String {
+            case "sent": return "Mark sent"
+            case "paid": return "Mark paid"
+            case "void": return "Void"
+            case "draft": return "Reopen as draft"
+            default: return "Edit invoice"
+            }
+        case .expenseCreate(let create):
+            return "New expense: \(create.label)"
+        case .expensePatch(let patch):
+            return "Edit expense: \(patch.target.label)"
+        case .expenseReceipt(let receipt):
+            return "Receipt \(receipt.name)"
+        case .expenseReceiptDelete(let target):
+            return "Remove receipt: \(target.label)"
+        case .expenseDelete(let target):
+            return "Delete expense: \(target.label)"
+        case .expenseRestore(let target):
+            return "Undo delete: \(target.label)"
+        case .appSettings:
+            return "Rates and setup fee"
+        case .invoiceSettings:
+            return "Business details"
         }
     }
 
     /// "#1012", "Mileage" or "Work day".
     var subject: String {
+        if case .invoicePatch(let patch) = action { return patch.label }
+        if case .invoiceCreate = action { return "Invoice" }
+        if action.isExpense { return "Expense" }
+        if action.isSettings { return "Settings" }
         if let deliveryNumber { return "#\(deliveryNumber)" }
         if action.isLiveDay { return "Work day" }
         return deliveryID == nil ? "Mileage" : "Delivery"
@@ -322,6 +444,22 @@ final class Outbox {
         }
         enqueue(.mileage(upload), deliveryID: nil, deliveryNumber: nil)
     }
+
+    /// Swaps a waiting item's change for a newer one (for example the latest copy of an invoice that hasn't
+    /// been saved yet). False when it's being sent right now or is gone, so the caller queues a new item.
+    @discardableResult
+    func replaceAction(_ id: UUID, with action: OutboxAction) -> Bool {
+        guard id != sendingID, let index = items.firstIndex(where: { $0.id == id }), !items[index].isBlocked else {
+            return false
+        }
+        items[index].action = action
+        save()
+        process()
+        return true
+    }
+
+    /// The item is being sent right now (it can't be changed or discarded).
+    func isSending(_ id: UUID) -> Bool { sendingID == id }
 
     // MARK: - Waiting for one item
 
@@ -575,6 +713,72 @@ final class Outbox {
             let _: MileageTripResponse = try await api.send(.patch, "/mileage/\(tripID)", body: body)
             LiveDayManager.shared.serverConfirmed(segmentID: confirm.segmentID)
             return nil
+
+        case .invoiceCreate(let create):
+            let response = try await api.sendJSON(.post, "/invoices", json: create.body, as: InvoiceResponseBody.self)
+            InvoiceStore.shared.serverSaved(response.invoice, clientRef: create.clientRef)
+            return nil
+
+        case .invoicePatch(let patch):
+            let id = try await InvoiceStore.shared.resolveID(patch.invoiceID, clientRef: patch.clientRef)
+            let response = try await api.sendJSON(.patch, "/invoices/\(id)", json: patch.body, as: InvoiceResponseBody.self)
+            InvoiceStore.shared.serverSaved(response.invoice, clientRef: patch.clientRef)
+            return nil
+
+        case .expenseCreate(let create):
+            let response = try await api.sendJSON(.post, "/expenses", json: create.body, as: ExpenseResponseBody.self)
+            ExpenseStore.shared.serverSaved(response.expense)
+            return nil
+
+        case .expensePatch(let patch):
+            let id = try await ExpenseStore.shared.resolveID(patch.target)
+            let response = try await api.sendJSON(.patch, "/expenses/\(id)", json: patch.body, as: ExpenseResponseBody.self)
+            ExpenseStore.shared.serverSaved(response.expense)
+            return nil
+
+        case .expenseReceipt(let receipt):
+            let id = try await ExpenseStore.shared.resolveID(receipt.target)
+            let data = try Data(contentsOf: fileURL(receipt.fileName))
+            let (body, _) = try await api.data(
+                "PUT", "/expenses/\(id)/receipt", query: ["name": receipt.name],
+                rawBody: (data, receipt.contentType), timeout: 120
+            )
+            if let response = try? APIClient.typedDecoder.decode(ExpenseResponseBody.self, from: body) {
+                ExpenseStore.shared.serverSaved(response.expense)
+            }
+            return nil
+
+        case .expenseReceiptDelete(let target):
+            let id = try await ExpenseStore.shared.resolveID(target)
+            let response: ExpenseResponseBody = try await api.send(.delete, "/expenses/\(id)/receipt")
+            ExpenseStore.shared.serverSaved(response.expense)
+            return nil
+
+        case .expenseDelete(let target):
+            let id = try await ExpenseStore.shared.resolveID(target)
+            let _: EmptyResponse = try await api.send(.delete, "/expenses/\(id)")
+            ExpenseStore.shared.serverDeleted(id: id)
+            return nil
+
+        case .expenseRestore(let target):
+            let id = try await ExpenseStore.shared.resolveID(target)
+            let (body, _) = try await api.data("POST", "/expenses/\(id)/restore")
+            if let response = try? APIClient.typedDecoder.decode(ExpenseResponseBody.self, from: body) {
+                ExpenseStore.shared.serverSaved(response.expense)
+            } else {
+                await ExpenseStore.shared.refresh()
+            }
+            return nil
+
+        case .appSettings(let body):
+            let response = try await api.sendJSON(.patch, "/admin/app-settings", json: body, as: AppSettingsResponse.self)
+            FinanceSettingsStore.shared.serverSaved(app: response.settings)
+            return nil
+
+        case .invoiceSettings(let body):
+            let response = try await api.sendJSON(.patch, "/admin/invoice-settings", json: body, as: InvoiceSettingsResponse.self)
+            FinanceSettingsStore.shared.serverSaved(invoice: response.settings)
+            return nil
         }
     }
 
@@ -688,7 +892,7 @@ final class Outbox {
         items = saved.sorted { $0.createdAt < $1.createdAt }
     }
 
-    private func writeFile(_ data: Data, named name: String) throws {
+    func writeFile(_ data: Data, named name: String) throws {
         try FileManager.default.createDirectory(at: Self.filesFolder, withIntermediateDirectories: true)
         try data.write(to: fileURL(name), options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
     }

@@ -156,6 +156,11 @@ final class AppSession {
         LocationSharing.shared.stop()
         LiveDayManager.shared.pauseForLogout()
         Self.cachedAdmin = nil
+        // Invoices, expenses and settings copied from the portal.
+        InvoiceStore.shared.clear()
+        ExpenseStore.shared.clear()
+        FinanceSettingsStore.shared.clear()
+        OfflineCache.clearFinance()
         #endif
     }
 

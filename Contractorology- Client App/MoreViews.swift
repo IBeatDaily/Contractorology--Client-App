@@ -25,6 +25,11 @@ struct MoreView: View {
                         .frame(minHeight: 44)
                 }
                 .accessibilityIdentifier("mileageLink")
+                NavigationLink { FinanceSettingsView() } label: {
+                    Label("Invoices & Expenses", systemImage: "building.columns")
+                        .frame(minHeight: 44)
+                }
+                .accessibilityIdentifier("financeSettingsLink")
                 NavigationLink { OutboxView() } label: {
                     HStack {
                         Label("Outbox", systemImage: "tray.and.arrow.up")

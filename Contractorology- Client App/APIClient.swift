@@ -387,47 +387,61 @@ nonisolated enum InvoiceStatus: String, Sendable {
 }
 
 nonisolated struct InvoiceLine: Codable, Hashable, Sendable {
-    let date: String?
-    let description: String?
-    let miles: Double?
-    let extra: String?
-    let amount: Double?
+    var date: String?
+    var description: String?
+    var miles: Double?
+    var extra: String?
+    var amount: Double?
+}
+
+/// `card` on an invoice: the delivery's card on file (`held`, `saved`, `failed`…) and its label.
+nonisolated struct InvoiceCard: Codable, Hashable, Sendable {
+    var status: String?
+    var label: String?
 }
 
 nonisolated struct Invoice: Codable, Identifiable, Hashable, Sendable {
-    let id: String
-    let number: Int?
-    let kind: String?
-    let status: String?
-    let companyId: String?
-    let deliveryId: String?
-    let billToName: String?
-    let billToAttn: String?
-    let billToAddress: String?
-    let billToEmail: String?
-    let invoiceDate: String?
-    let periodStart: String?
-    let periodEnd: String?
-    let dueDate: String?
-    let extraColLabel: String?
-    let lines: [InvoiceLine]?
-    let subtotal: Double?
-    let credits: Double?
-    let total: Double?
-    let summary: String?
-    let footer: String?
-    let notes: String?
-    let needsPrice: Bool?
-    let sentAt: String?
-    let sentTo: String?
-    let paidAt: String?
-    let paidAmount: Double?
-    let voidedAt: String?
-    let source: String?
-    let pdfUrl: String?
-    let filename: String?
-    let createdAt: String?
-    let updatedAt: String?
+    var id: String
+    var number: Int?
+    var kind: String?
+    var status: String?
+    var companyId: String?
+    var deliveryId: String?
+    var billToName: String?
+    var billToAttn: String?
+    var billToAddress: String?
+    var billToEmail: String?
+    var invoiceDate: String?
+    var periodStart: String?
+    var periodEnd: String?
+    var dueDate: String?
+    var extraColLabel: String?
+    var lines: [InvoiceLine]?
+    var subtotal: Double?
+    var credits: Double?
+    var total: Double?
+    var summary: String?
+    var footer: String?
+    var notes: String?
+    var needsPrice: Bool?
+    var sentAt: String?
+    var sentTo: String?
+    var paidAt: String?
+    var paidAmount: Double?
+    var voidedAt: String?
+    var source: String?
+    var pdfUrl: String?
+    var filename: String?
+    var createdAt: String?
+    var updatedAt: String?
+    /// The app's own id for the invoice, sent on create so a retry never makes a second one.
+    var clientRef: String? = nil
+    /// The customer pay link (only while online payment is live and the invoice can be paid).
+    var payUrl: String? = nil
+    /// `square` or `card` when paid online, nil otherwise.
+    var paidVia: String? = nil
+    /// The card on file for the invoice's delivery, if any.
+    var card: InvoiceCard? = nil
 
     var statusKind: InvoiceStatus { InvoiceStatus(rawValue: status ?? "") ?? .unknown }
     var numberText: String { number.map { "#\($0)" } ?? "#—" }
@@ -1168,7 +1182,7 @@ final class APIClient {
 // else, so the token rules, 401 sign out and error messages are exactly the same.
 
 enum HTTPMethod: String {
-    case get = "GET", post = "POST", patch = "PATCH", delete = "DELETE"
+    case get = "GET", post = "POST", patch = "PATCH", put = "PUT", delete = "DELETE"
 }
 
 /// For endpoints whose reply isn't needed (`{ "ok": true }` or nothing).
@@ -1241,6 +1255,17 @@ extension APIClient {
             throw APIError.decoding("This change couldn't be prepared for sending.")
         }
         let (data, _) = try await self.data(method.rawValue, path, rawBody: (encoded, "application/json"))
+        return try decodeTyped(Response.self, from: data)
+    }
+
+    /// Request with a JSON body that was already built (invoice and expense bodies kept in the outbox).
+    func sendJSON<Response: Decodable>(
+        _ method: HTTPMethod,
+        _ path: String,
+        json: Data,
+        as type: Response.Type = Response.self
+    ) async throws -> Response {
+        let (data, _) = try await self.data(method.rawValue, path, rawBody: (json, "application/json"))
         return try decodeTyped(Response.self, from: data)
     }
 

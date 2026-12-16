@@ -114,7 +114,7 @@ struct AdminTabView: View {
     @Environment(AppSession.self) private var session
     @Environment(\.scenePhase) private var scenePhase
 
-    private enum Tab: Hashable { case deliveries, customers, invoices, more }
+    private enum Tab: Hashable { case deliveries, customers, invoices, expenses, more }
 
     @State private var tab: Tab = .deliveries
     /// The Deliveries stack, so a tapped notification can open its delivery.
@@ -152,6 +152,10 @@ struct AdminTabView: View {
             }
             .tabItem { Label("Invoices", systemImage: "doc.text") }
             .tag(Tab.invoices)
+
+            ExpensesView()
+                .tabItem { Label("Expenses", systemImage: "creditcard") }
+                .tag(Tab.expenses)
 
             NavigationStack {
                 MoreView()

@@ -419,6 +419,8 @@ Dates are plain `YYYY-MM-DD`. Totals are worked out by the server from the lines
 ### GET /invoices
 Query params (all optional): `status` (`draft`, `sent`, `paid`, `void`, or `open` = draft and sent), `company_id`, `updated_since` (ISO timestamp), `limit` (default 200, max 1000).
 
+**Paging.** Add `offset` to get the next page. Every answer has `more` (true when there are more invoices after this page) and `next_offset`. Keep asking with `offset=next_offset` until `more` is false. With `updated_since` the list comes oldest change first (so paging never skips anything); without it, newest number first. When syncing, save the `server_time` from the **first** page as the next cursor.
+
 Returns `{ "invoices": [Invoice...], "next_number": 1006, "server_time": "2026-12-12T03:30:00.000Z" }`, highest number first, each with its `lines`. For syncing, save `server_time` and send it as `updated_since` next time.
 
 ### GET /invoices/{id}

@@ -47,6 +47,26 @@ nonisolated enum OfflineCache {
         }
     }
 
+    // MARK: - Invoices, expenses and settings
+
+    /// Saves any value under `finance-<name>.json` (the invoice, expense and settings caches).
+    static func saveFinance<Value: Encodable>(_ value: Value, name: String) {
+        write(value, to: "finance-\(name).json")
+    }
+
+    static func finance<Value: Decodable>(_ type: Value.Type, name: String) -> Value? {
+        read(type, from: "finance-\(name).json")
+    }
+
+    /// Forgets the invoice, expense and settings caches (on log out).
+    static func clearFinance() {
+        let fileManager = FileManager.default
+        guard let files = try? fileManager.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil) else { return }
+        for file in files where file.lastPathComponent.hasPrefix("finance-") {
+            try? fileManager.removeItem(at: file)
+        }
+    }
+
     /// Removes everything (used when the driver logs out and deletes waiting changes).
     static func clear() {
         try? FileManager.default.removeItem(at: folder)

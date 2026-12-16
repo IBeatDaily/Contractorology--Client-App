@@ -1,0 +1,825 @@
+#if ADMIN
+// Admin build only (the "Contractorology Admin" scheme). Not compiled into the customer app.
+// Brought over from the invoice app (InvoiceEditor.swift): the weekly day rate invoice editor. Days and
+// adjustments are written to the portal as plain invoice lines in the invoice app's exact format, with the
+// rates from the portal's `day_rate`. Edits save on their own through the Outbox.
+
+import SwiftUI
+import UIKit
+
+/// Loads the invoice (from the saved list, or the portal) and opens the editor.
+struct InvoiceEditorView: View {
+    private let invoiceId: String?
+    private let newDraft: InvoiceDraft?
+
+    @State private var loaded: InvoiceDraft?
+    @State private var loadError: String?
+
+    init(invoiceId: String) {
+        self.invoiceId = invoiceId
+        newDraft = nil
+    }
+
+    init(draft: InvoiceDraft) {
+        invoiceId = nil
+        newDraft = draft
+    }
+
+    var body: some View {
+        Group {
+            if let loaded {
+                InvoiceEditorForm(initial: loaded)
+            } else if let loadError {
+                ErrorStateView(message: loadError) { Task { await load() } }
+            } else {
+                LoadingStateView(text: "Loading invoice…")
+            }
+        }
+        .background(Brand.background)
+        .task { if loaded == nil { await load() } }
+    }
+
+    private func load() async {
+        let settings = FinanceSettingsStore.shared
+        // Day lines are matched against the portal's day rate, so get it once before the first open.
+        if settings.serverApp == nil { await settings.refresh() }
+        if let newDraft {
+            loaded = newDraft
+            return
+        }
+        guard let invoiceId else { return }
+        if let invoice = InvoiceStore.shared.invoice(id: invoiceId) {
+            loaded = InvoiceDraft(invoice: invoice, rate: settings.dayRate)
+            return
+        }
+        do {
+            let invoice = try await APIClient.shared.invoice(id: invoiceId)
+            InvoiceStore.shared.serverSaved(invoice, clientRef: nil)
+            loaded = InvoiceDraft(invoice: InvoiceStore.shared.invoice(id: invoiceId) ?? invoice, rate: settings.dayRate)
+            loadError = nil
+        } catch {
+            loadError = userMessage(for: error)
+        }
+    }
+}
+
+/// The mileage loaded for the invoice's days, kept on the phone so it shows offline.
+private struct MileageCacheEntry: Codable {
+    var fetchedAt: Date
+    var summary: MileageSummary
+}
+
+private enum MileageLoadStatus {
+    case idle, loading, loaded, failed
+}
+
+struct InvoiceEditorForm: View {
+    @Environment(AppSession.self) private var session
+
+    @State private var draft: InvoiceDraft
+    /// The copy last handed to the outbox (nil until a new invoice is first saved).
+    @State private var baseline: InvoiceDraft?
+    @State private var showClientPicker = false
+    @State private var skipWeekends = true
+    @State private var showPreview = false
+    @State private var confirmingVoid = false
+    @State private var showDuplicatedNotice = false
+    @State private var saveTask: Task<Void, Never>?
+    /// The portal's mileage log for the service days, used to fill in each day's miles.
+    @State private var mileage: MileageSummary?
+    @State private var mileageStatus: MileageLoadStatus = .idle
+    @State private var mileageFetchedAt: Date?
+
+    init(initial: InvoiceDraft) {
+        _draft = State(initialValue: initial)
+        _baseline = State(initialValue: initial.isNew ? nil : initial)
+    }
+
+    private var store: InvoiceStore { .shared }
+    private var rate: DayRate { FinanceSettingsStore.shared.dayRate }
+
+    private var currentClient: Company? { session.clients.client(id: draft.companyId) }
+
+    /// Payment terms of the invoice's client, or the standard 10 days.
+    private var terms: Int { currentClient?.termsDays ?? InvoiceDefaults.termsDays }
+
+    private func dueDate(after date: Date, days: Int) -> Date {
+        PortalDay.addingDays(days, to: date)
+    }
+
+    private func isSameDay(_ a: Date, _ b: Date) -> Bool {
+        Calendar.current.isDate(a, inSameDayAs: b)
+    }
+
+    // MARK: Miles from the mileage log
+
+    /// The client whose trips fill in the miles: only weekly invoices for day rate clients.
+    private var dayMilesClientID: String? {
+        guard draft.isWeekly, !draft.usesFixedLines, let client = currentClient, client.isDayRate else { return nil }
+        return client.id
+    }
+
+    /// First and last service day, `YYYY-MM-DD`, for GET /mileage.
+    private var mileageRange: (from: String, to: String)? {
+        let dates = draft.sortedDays.filter { $0.kind == .service }.map(\.date)
+        guard let first = dates.first, let last = dates.last else { return nil }
+        return (PortalDay.string(first), PortalDay.string(last))
+    }
+
+    /// Reruns the mileage load when the client, any service day's date or the status change.
+    private var mileageTaskID: String {
+        let days = draft.sortedDays.filter { $0.kind == .service }.map { PortalDay.string($0.date) }
+        return ([dayMilesClientID ?? "", draft.status.rawValue] + days).joined(separator: "|")
+    }
+
+    private var loggedMiles: [String: LoggedDayMiles] {
+        guard let clientID = dayMilesClientID, let mileage else { return [:] }
+        return mileage.loggedMilesByDay(companyID: clientID)
+    }
+
+    private var odometerTrips: [String: [MileageTrip]] {
+        guard let clientID = dayMilesClientID, let mileage else { return [:] }
+        return mileage.odometerTripsByDay(companyID: clientID)
+    }
+
+    private var hasToday: Bool {
+        let today = Calendar.current.startOfDay(for: .now)
+        return draft.days.contains { Calendar.current.startOfDay(for: $0.date) == today }
+    }
+
+    // MARK: Body
+
+    var body: some View {
+        let locked = draft.isLocked
+        VStack(spacing: 0) {
+            Form {
+                invoiceSection(locked: locked)
+
+                billToSection
+                    .disabled(locked)
+
+                if let lines = draft.fixedLines {
+                    fixedLinesSection(lines)
+                } else {
+                    serviceDaySections(locked: locked)
+                }
+
+                Section("Notes on the invoice (optional)") {
+                    TextField("Notes", text: $draft.notes, axis: .vertical)
+                }
+                .brandRow()
+                .disabled(locked)
+
+                Section {
+                    LabeledContent("Total due") {
+                        Text(Fmt.money(draft.total(rate))).bold()
+                    }
+                }
+                .brandRow()
+
+                if !draft.isNumberPending && draft.status != .void {
+                    Section {
+                        Button("Void Invoice", role: .destructive) { confirmingVoid = true }
+                    } footer: {
+                        Text("Invoices with a number are voided instead of deleted, so the number is never reused.")
+                    }
+                    .brandRow()
+                }
+            }
+            .brandListBackground()
+            .scrollDismissesKeyboard(.interactively)
+            .refreshable { await loadMileage() }
+            .task(id: mileageTaskID) { await loadMileage() }
+
+            summaryBar
+        }
+        .navigationTitle(draft.number.map { "Invoice #\(String($0))" } ?? "New Invoice")
+        .navigationBarTitleDisplayMode(.inline)
+        .brandNavigationBar()
+        .toolbar {
+            ToolbarItemGroup(placement: .primaryAction) {
+                if !draft.usesFixedLines {
+                    Menu {
+                        Button("Duplicate for Next Week", systemImage: "doc.on.doc") { duplicateThisInvoice() }
+                    } label: {
+                        Label("Actions", systemImage: "ellipsis.circle")
+                    }
+                }
+                Button("Preview and PDF", systemImage: "doc.richtext") { openPreview() }
+            }
+            // Number pads have no return key, so give them a way to close.
+            ToolbarItemGroup(placement: .keyboard) {
+                Spacer()
+                Button("Done") {
+                    UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+                }
+            }
+        }
+        // Due dates set from the client's terms move with the invoice date.
+        .onChange(of: draft.invoiceDate) { oldDate, newDate in
+            if isSameDay(draft.dueDate, dueDate(after: oldDate, days: terms)) {
+                draft.dueDate = dueDate(after: newDate, days: terms)
+            }
+        }
+        // Edits save on their own a moment after the last change, and when leaving the screen.
+        .onChange(of: draft) { scheduleSave() }
+        .onChange(of: store.serverInvoices.first { $0.clientRef == draft.clientRef }?.number) { adoptServerID() }
+        .onAppear { adoptServerID() }
+        .onDisappear {
+            saveTask?.cancel()
+            saveNow()
+        }
+        .sheet(isPresented: $showClientPicker) {
+            ClientPickerSheet(selectedId: draft.companyId) { company in
+                applyClient(company)
+                showClientPicker = false
+            }
+        }
+        .sheet(isPresented: $showPreview) {
+            InvoicePreviewSheet(clientRef: draft.clientRef, invoiceID: draft.serverID)
+        }
+        .confirmationDialog("Void this invoice?", isPresented: $confirmingVoid, titleVisibility: .visible) {
+            Button("Void Invoice \(draft.number.map { "#\($0)" } ?? "")", role: .destructive) {
+                draft.status = .void
+                saveNow()
+            }
+        } message: {
+            Text("A voided invoice keeps its number so it's never reused, and it no longer counts as income.")
+        }
+        .alert("Invoice duplicated", isPresented: $showDuplicatedNotice) {
+            Button("OK") {}
+        } message: {
+            Text("A draft for next week was created. It gets its number from the portal; you'll find it at the top of the invoice list.")
+        }
+    }
+
+    // MARK: Sections
+
+    @ViewBuilder
+    private func invoiceSection(locked: Bool) -> some View {
+        Section("Invoice") {
+            if draft.status == .void {
+                Label("This invoice is void. It keeps its number and doesn't count as income.", systemImage: "xmark.circle")
+                    .foregroundStyle(Brand.secondaryText)
+            } else {
+                Picker("Status", selection: statusBinding) {
+                    Text("Draft").tag(InvoiceStatus.draft)
+                    Text("Sent").tag(InvoiceStatus.sent)
+                    Text("Paid").tag(InvoiceStatus.paid)
+                }
+                .pickerStyle(.segmented)
+                if locked {
+                    Text("This invoice is \(draft.status.label.lowercased()), so its days and amounts are locked.")
+                        .font(.caption)
+                        .foregroundStyle(Brand.secondaryText)
+                    Button("Reopen as draft") { statusBinding.wrappedValue = .draft }
+                }
+            }
+            // The portal hands out every number; it can't be typed here.
+            LabeledContent("Invoice number") {
+                Text(draft.number.map { String($0) } ?? "Number pending")
+                    .foregroundStyle(draft.isNumberPending ? Brand.secondaryText : Brand.ink)
+            }
+            if draft.isNumberPending {
+                Text("The portal gives this invoice its number once it has at least one line and the app is online. It can be shared after that.")
+                    .font(.caption)
+                    .foregroundStyle(Brand.secondaryText)
+            }
+            DatePicker("Invoice date", selection: $draft.invoiceDate, displayedComponents: .date)
+                .disabled(locked)
+            DatePicker("Due date", selection: $draft.dueDate, displayedComponents: .date)
+                .disabled(locked)
+            if !locked && !isSameDay(draft.dueDate, dueDate(after: draft.invoiceDate, days: terms)) {
+                Button("Reset to \(terms) days after invoice date") {
+                    draft.dueDate = dueDate(after: draft.invoiceDate, days: terms)
+                }
+            }
+        }
+        .brandRow()
+    }
+
+    private var statusBinding: Binding<InvoiceStatus> {
+        Binding(get: { draft.status }, set: { status in
+            draft.status = status
+            if status == .paid {
+                if draft.paidAt == nil { draft.paidAt = APIClient.isoString(from: .now) }
+            } else {
+                draft.paidAt = nil
+                draft.paidAmount = nil
+            }
+            if status != .sent { draft.sentTo = nil }
+        })
+    }
+
+    /// The Customer picker, then the Bill To fields, which can still be changed for this invoice.
+    private var billToSection: some View {
+        Section {
+            Button {
+                showClientPicker = true
+            } label: {
+                LabeledContent("Customer") {
+                    HStack(spacing: 6) {
+                        Text(currentClient?.name ?? (draft.companyId == nil ? "No client" : draft.billToName.nilIfBlank ?? "Client"))
+                            .foregroundStyle(draft.companyId == nil ? Brand.secondaryText : Brand.ink)
+                        Image(systemName: "chevron.right")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(Brand.secondaryText)
+                    }
+                }
+                .foregroundStyle(Brand.ink)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityIdentifier("invoiceCustomerButton")
+            TextField("Name", text: $draft.billToName, prompt: Text(InvoiceDefaults.clientName))
+            TextField("Attn", text: $draft.billToAttn, prompt: Text(InvoiceDefaults.stripAttention(InvoiceDefaults.clientAttention)))
+            // Street and city on two lines, as printed under the name on the invoice.
+            AddressField(title: "Address", value: Binding(
+                get: { AddressValue(text: draft.billToAddress) },
+                set: { value in
+                    draft.billToAddress = value.pickedText != nil ? AddressLines(value.text).twoLines : value.text
+                }
+            ))
+            TextField("Email", text: $draft.billToEmail)
+                .keyboardType(.emailAddress)
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+        } header: {
+            Text("Bill To")
+        } footer: {
+            if draft.billToName.trimmed.isEmpty && draft.companyId == nil {
+                Text("With no name, the invoice is billed to \(InvoiceDefaults.clientName)")
+            }
+        }
+        .brandRow()
+    }
+
+    /// Fills the Bill To from the picked client.
+    private func applyClient(_ client: Company) {
+        // The due date follows the client's terms unless it was changed by hand.
+        let followsTerms = isSameDay(draft.dueDate, dueDate(after: draft.invoiceDate, days: terms))
+        draft.companyId = client.id
+        draft.billToName = client.name ?? ""
+        draft.billToAttn = client.billingAttn?.trimmed ?? ""
+        // Clients keep their address on one line; the Bill To prints it on two.
+        draft.billToAddress = client.address?.nilIfBlank.map { AddressLines($0).twoLines } ?? ""
+        draft.billToEmail = client.billingEmail?.trimmed ?? ""
+        if draft.isNew || followsTerms {
+            draft.dueDate = dueDate(after: draft.invoiceDate, days: client.termsDays ?? InvoiceDefaults.termsDays)
+        }
+        // Day rate clients are billed weekly; per delivery clients get a manual invoice.
+        if draft.isNew && !draft.usesFixedLines {
+            draft.kind = client.isDayRate ? "weekly" : "manual"
+        }
+    }
+
+    /// Lines of a delivery invoice (or one made on the portal). They're changed there.
+    @ViewBuilder
+    private func fixedLinesSection(_ lines: [InvoiceLine]) -> some View {
+        Section {
+            ForEach(Array(lines.enumerated()), id: \.offset) { _, line in
+                HStack(alignment: .top) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(line.description ?? "")
+                        let details = [
+                            Fmt.day(line.date).flatMap { line.date == nil ? nil : $0 },
+                            line.miles.map { "\($0.formatted(.number.precision(.fractionLength(0...1)))) mi" },
+                            line.extra,
+                        ].compactMap { $0 }
+                        if !details.isEmpty {
+                            Text(details.joined(separator: " • "))
+                                .font(.caption)
+                                .foregroundStyle(Brand.secondaryText)
+                        }
+                    }
+                    Spacer()
+                    Text(Fmt.money(line.amount))
+                        .bold()
+                        .foregroundStyle((line.amount ?? 0) < 0 ? Brand.danger : Brand.ink)
+                }
+                .accessibilityElement(children: .combine)
+            }
+            if draft.needsPrice {
+                Label("This delivery had no miles or price, so the total is $0. Set the final price on the delivery and its draft invoice updates.",
+                      systemImage: "exclamationmark.triangle.fill")
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+            }
+        } header: {
+            Text("Lines")
+        } footer: {
+            Text(draft.kind == "delivery"
+                 ? "This delivery invoice is made from the delivery; change its price on the delivery."
+                 : "This invoice was made on the portal; change its lines there.")
+        }
+        .brandRow()
+    }
+
+    @ViewBuilder
+    private func serviceDaySections(locked: Bool) -> some View {
+        Section("Add service days") {
+            HStack(spacing: 10) {
+                Button("This Work Week (Mon–Fri)") { addWorkWeek(offsetWeeks: 0) }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.8)
+                Button("Last Work Week") { addWorkWeek(offsetWeeks: -1) }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.8)
+                    .accessibilityIdentifier("lastWorkWeekButton")
+            }
+            .tint(Brand.tint)
+
+            Button("Add today, \(Self.dayText(.now))") { addToday() }
+                .disabled(hasToday)
+
+            DatePicker("From", selection: fromBinding, displayedComponents: .date)
+            DatePicker("To", selection: toBinding, displayedComponents: .date)
+            Toggle("Work days only (skip weekends)", isOn: $skipWeekends)
+
+            Button("Add date range") { addDays() }
+        }
+        .brandRow()
+        .disabled(locked)
+
+        Section {
+            if draft.days.isEmpty {
+                Text("No days yet.").foregroundStyle(Brand.secondaryText)
+            }
+        } header: {
+            Text("Service days (\(draft.days.count))")
+        } footer: {
+            if dayMilesClientID != nil && !locked && !draft.days.isEmpty {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Miles fill in from confirmed trips in the mileage log. Miles you type are kept.")
+                    mileageStatusLine
+                }
+            }
+        }
+        .brandRow()
+
+        // Each day gets its own section so every control sits in its own row; when several controls share
+        // one Form row, a tap anywhere in the row can trigger the wrong one.
+        let logged = loggedMiles
+        let odometers = odometerTrips
+        ForEach(draft.sortedDays) { day in
+            let key = PortalDay.string(day.date)
+            Section {
+                InvoiceDayRows(
+                    day: dayBinding(day.id, fallback: day),
+                    rate: rate,
+                    logged: logged[key],
+                    odometerTrips: odometers[key] ?? [],
+                    onDelete: { draft.days.removeAll { $0.id == day.id } }
+                )
+            }
+            .brandRow()
+            .disabled(locked)
+        }
+
+        Section("Adjustments") {
+            ForEach($draft.adjustments) { $adjustment in
+                AdjustmentRow(adjustment: $adjustment) {
+                    draft.adjustments.removeAll { $0.id == adjustment.id }
+                }
+            }
+            Button("Add setup fee discount") { addAdjustment(setup: true) }
+                .accessibilityIdentifier("addSetupDiscountButton")
+            Button("Add other adjustment") { addAdjustment(setup: false) }
+            Text("Setup fee discounts are entered as positive numbers and subtract automatically. For any other credit, enter a negative number. A day you cancelled is credited by its day type, so it doesn't need an adjustment.")
+                .font(.caption)
+                .foregroundStyle(Brand.secondaryText)
+        }
+        .brandRow()
+        .disabled(locked)
+    }
+
+    /// "As of Dec 12, 3:42 PM", "Updating…" or "Couldn't update mileage".
+    private var mileageStatusLine: some View {
+        HStack(spacing: 6) {
+            if mileageStatus == .loading {
+                ProgressView().controlSize(.small)
+                Text("Updating…")
+            } else if mileageStatus == .failed {
+                Text("Couldn't update mileage")
+            }
+            if let mileageFetchedAt {
+                Text("As of \(mileageFetchedAt, format: .dateTime.month(.abbreviated).day().hour().minute())")
+            }
+        }
+        .font(.caption)
+        .foregroundStyle(Brand.secondaryText)
+    }
+
+    /// Pinned bottom summary bar.
+    private var summaryBar: some View {
+        VStack(spacing: 0) {
+            Divider()
+            HStack(alignment: .center) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("TOTAL DUE")
+                        .font(.caption2.weight(.bold))
+                        .foregroundStyle(Brand.secondaryText)
+                    Text(Fmt.money(draft.total(rate)))
+                        .font(.title3.weight(.bold))
+                        .monospacedDigit()
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.7)
+                }
+                // The total gets room first on narrow iPhones; the day/mile summary gives way.
+                .layoutPriority(1)
+
+                Spacer()
+
+                VStack(alignment: .trailing, spacing: 2) {
+                    Text("\(draft.serviceDayCount) \(draft.serviceDayCount == 1 ? "day" : "days")")
+                        .font(.caption.weight(.semibold))
+                    if draft.totalMiles > 0 {
+                        Text("\(draft.totalMiles) mi (\(draft.totalExtraMiles(rate)) over \(rate.includedMiles))")
+                            .font(.caption2)
+                            .foregroundStyle(Brand.secondaryText)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.8)
+                    }
+                }
+                .padding(.trailing, 6)
+                .opacity(draft.usesFixedLines ? 0 : 1)
+
+                Button {
+                    openPreview()
+                } label: {
+                    Label("Preview & PDF", systemImage: "doc.richtext")
+                        .font(.subheadline.weight(.semibold))
+                        .fixedSize()
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(Brand.primaryFill)
+                .foregroundStyle(Brand.primaryText)
+                .accessibilityIdentifier("previewInvoiceButton")
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 10)
+            .background(.bar)
+        }
+    }
+
+    // MARK: Days
+
+    private func dayBinding(_ id: UUID, fallback: WeeklyDay) -> Binding<WeeklyDay> {
+        Binding(
+            get: { draft.days.first { $0.id == id } ?? fallback },
+            set: { newValue in
+                if let index = draft.days.firstIndex(where: { $0.id == id }) { draft.days[index] = newValue }
+            }
+        )
+    }
+
+    private var from: Date { draft.servicePeriod?.lowerBound ?? Calendar.current.startOfDay(for: .now) }
+    private var to: Date { draft.servicePeriod?.upperBound ?? Calendar.current.startOfDay(for: .now) }
+
+    /// From/To are saved on the invoice. Changing one also saves the other so the pair stays put instead
+    /// of following the service days.
+    private var fromBinding: Binding<Date> {
+        Binding(get: { from }, set: { newFrom in
+            draft.periodEnd = to
+            draft.periodStart = Calendar.current.startOfDay(for: newFrom)
+        })
+    }
+
+    private var toBinding: Binding<Date> {
+        Binding(get: { to }, set: { newTo in
+            draft.periodStart = from
+            draft.periodEnd = Calendar.current.startOfDay(for: newTo)
+        })
+    }
+
+    private func addToday() {
+        guard !hasToday else { return }
+        draft.days.append(WeeklyDay(date: Calendar.current.startOfDay(for: .now)))
+    }
+
+    private func addWorkWeek(offsetWeeks: Int) {
+        let cal = Calendar.current
+        let baseDate = cal.date(byAdding: .weekOfYear, value: offsetWeeks, to: .now) ?? .now
+        guard let weekInterval = cal.dateInterval(of: .weekOfYear, for: baseDate) else { return }
+        // Find Monday of the week.
+        var monday = weekInterval.start
+        while cal.component(.weekday, from: monday) != 2 {
+            monday = cal.date(byAdding: .day, value: 1, to: monday) ?? monday
+        }
+        let existing = Set(draft.days.map { cal.startOfDay(for: $0.date) })
+        for offset in 0..<5 {
+            guard let target = cal.date(byAdding: .day, value: offset, to: monday) else { continue }
+            let day = cal.startOfDay(for: target)
+            if !existing.contains(day) { draft.days.append(WeeklyDay(date: day)) }
+        }
+    }
+
+    private func addDays() {
+        let cal = Calendar.current
+        var day = cal.startOfDay(for: from)
+        let end = cal.startOfDay(for: max(from, to))
+        let existing = Set(draft.days.map { cal.startOfDay(for: $0.date) })
+        var count = 0
+        while day <= end && count < 62 {
+            if (!skipWeekends || !cal.isDateInWeekend(day)) && !existing.contains(day) {
+                draft.days.append(WeeklyDay(date: day))
+            }
+            day = cal.date(byAdding: .day, value: 1, to: day) ?? end.addingTimeInterval(86_400)
+            count += 1
+        }
+    }
+
+    private func addAdjustment(setup: Bool) {
+        draft.adjustments.append(WeeklyAdjustment(title: setup ? WeeklyAdjustment.setupTitle : "", isSetupDiscount: setup))
+    }
+
+    // MARK: Mileage
+
+    /// Loads the mileage for the service days and fills in miles on a draft. Nothing is changed unless the
+    /// portal answered, so offline the last numbers stay as they are.
+    private func loadMileage() async {
+        guard let clientID = dayMilesClientID, let range = mileageRange else { return }
+        let cacheName = "mileage-\(range.from)_\(range.to)"
+        if let cached = OfflineCache.finance(MileageCacheEntry.self, name: cacheName) {
+            mileage = cached.summary
+            mileageFetchedAt = cached.fetchedAt
+        }
+        mileageStatus = .loading
+        do {
+            let query = [URLQueryItem(name: "from", value: range.from), URLQueryItem(name: "to", value: range.to)]
+            let fresh: MileageSummary = try await APIClient.shared.send(.get, "/mileage", query: query)
+            guard !Task.isCancelled else { return }
+            let entry = MileageCacheEntry(fetchedAt: .now, summary: fresh)
+            OfflineCache.saveFinance(entry, name: cacheName)
+            mileage = fresh
+            mileageFetchedAt = entry.fetchedAt
+            mileageStatus = .loaded
+            // Re-checked after the wait: never change miles on a sent or paid invoice.
+            guard draft.status == .draft, dayMilesClientID == clientID else { return }
+            let byDay = fresh.loggedMilesByDay(companyID: clientID)
+            for index in draft.days.indices {
+                let key = PortalDay.string(draft.days[index].date)
+                guard key >= range.from, key <= range.to else { continue }
+                draft.days[index].applyLoggedMiles(byDay[key] ?? .none)
+            }
+        } catch {
+            if !Task.isCancelled { mileageStatus = .failed }
+        }
+    }
+
+    // MARK: Saving
+
+    private func scheduleSave() {
+        saveTask?.cancel()
+        saveTask = Task {
+            try? await Task.sleep(for: .milliseconds(800))
+            guard !Task.isCancelled else { return }
+            saveNow()
+        }
+    }
+
+    /// Hands the changes to the outbox. A new invoice is created once it has a line (the portal needs one).
+    private func saveNow() {
+        adoptServerID()
+        guard draft != baseline else { return }
+        if baseline == nil && draft.lines(rate).isEmpty { return }
+        store.save(draft, baseline: baseline, rate: rate, clientEmail: currentClient?.billingEmail)
+        baseline = draft
+    }
+
+    /// Once the portal has saved a new invoice, edits go to it by id and the number shows.
+    private func adoptServerID() {
+        guard let saved = store.serverInvoices.first(where: { $0.clientRef == draft.clientRef }) else { return }
+        guard draft.serverID != saved.id || draft.number != saved.number else { return }
+        draft.serverID = saved.id
+        draft.number = saved.number
+        baseline?.serverID = saved.id
+        baseline?.number = saved.number
+    }
+
+    private func openPreview() {
+        saveTask?.cancel()
+        saveNow()
+        showPreview = true
+    }
+
+    private func duplicateThisInvoice() {
+        saveNow()
+        let copy = draft.duplicatedForNextWeek()
+        if !copy.lines(rate).isEmpty {
+            store.save(copy, baseline: nil, rate: rate, clientEmail: currentClient?.billingEmail)
+        }
+        showDuplicatedNotice = true
+    }
+
+    /// "Mon Dec 14"
+    static func dayText(_ date: Date) -> String {
+        date.formatted(.dateTime.weekday(.abbreviated).month(.abbreviated).day())
+    }
+}
+
+// MARK: - One service day
+
+private struct InvoiceDayRows: View {
+    @Binding var day: WeeklyDay
+    let rate: DayRate
+    /// What the mileage log says for this day, when the invoice's miles come from it.
+    let logged: LoggedDayMiles?
+    /// The client's trips that day with both odometer readings.
+    let odometerTrips: [MileageTrip]
+    let onDelete: () -> Void
+
+    /// Blank when there are no miles. Typing marks the miles as entered by hand.
+    private var milesBinding: Binding<Int?> {
+        Binding(get: { day.miles == 0 ? nil : day.miles }, set: { day.setMilesByHand($0 ?? 0) })
+    }
+
+    var body: some View {
+        Group {
+            HStack {
+                DatePicker("Date", selection: $day.date, displayedComponents: .date)
+                Button(role: .destructive, action: onDelete) {
+                    Image(systemName: "trash")
+                }
+                .buttonStyle(.borderless)
+                .accessibilityLabel("Delete day")
+            }
+            Picker("Type", selection: $day.kind) {
+                ForEach(DayKind.allCases) { kind in
+                    Text(kind.pickerLabel).tag(kind)
+                }
+            }
+            if day.kind == .service {
+                HStack(spacing: 8) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        TextField("Total miles that day", value: milesBinding, format: .number)
+                            .keyboardType(.numberPad)
+                        if day.milesFromLog {
+                            Text("From mileage log")
+                                .font(.caption)
+                                .foregroundStyle(Brand.secondaryText)
+                        } else if day.miles == 0 && logged == .unconfirmed {
+                            Text("Miles not confirmed yet")
+                                .font(.caption)
+                                .foregroundStyle(.orange)
+                        }
+                        ForEach(odometerTrips) { trip in
+                            Text("Odometer \(Self.reading(trip.startOdometer)) → \(Self.reading(trip.endOdometer))")
+                                .font(.caption)
+                                .foregroundStyle(Brand.secondaryText)
+                        }
+                    }
+                    Button("\(rate.includedMiles) mi") { day.setMilesByHand(rate.includedMiles) }
+                        .buttonStyle(.bordered)
+                        .tint(Brand.tint)
+                        .controlSize(.small)
+                }
+            }
+            TextField("Order or delivery references", text: $day.reference)
+            HStack {
+                if day.extraMiles(rate) > 0 {
+                    Text("\(day.extraMiles(rate)) miles over \(rate.includedMiles)")
+                        .font(.caption)
+                        .foregroundStyle(Brand.secondaryText)
+                }
+                Spacer()
+                Text(Fmt.money(day.amount(rate))).bold()
+            }
+        }
+    }
+
+    /// "365,161.5"
+    private static func reading(_ value: Double?) -> String {
+        (value ?? 0).formatted(.number.precision(.fractionLength(0...1)))
+    }
+}
+
+private struct AdjustmentRow: View {
+    @Binding var adjustment: WeeklyAdjustment
+    let onDelete: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                TextField("Description", text: $adjustment.title)
+                Button(role: .destructive, action: onDelete) {
+                    Image(systemName: "trash")
+                }
+                .buttonStyle(.borderless)
+                .accessibilityLabel("Delete adjustment")
+            }
+            HStack {
+                TextField(adjustment.isSetupDiscount ? "Discount amount" : "Amount", value: $adjustment.amount, format: .number)
+                    .keyboardType(adjustment.isSetupDiscount ? .decimalPad : .numbersAndPunctuation)
+                Spacer()
+                Text(Fmt.money(adjustment.signedAmount)).bold()
+            }
+        }
+        .padding(.vertical, 4)
+    }
+}
+#endif
