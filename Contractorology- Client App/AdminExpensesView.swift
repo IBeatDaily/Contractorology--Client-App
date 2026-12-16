@@ -10,6 +10,8 @@ struct ExpensesView: View {
     @State private var expenseBeingEdited: Expense?
     @State private var showingTaxExport = false
     @State private var searchText = ""
+    /// The search field is active (Find, ⌘F, on the Mac).
+    @State private var isSearching = false
     @State private var path: [ExpenseCategory] = []
     // Always opens on the current year, so the card never reopens on a stale year.
     @State private var selectedYear = Calendar.current.component(.year, from: .now)
@@ -100,7 +102,13 @@ struct ExpensesView: View {
                     onDeleteExpense: { toDelete = $0 }
                 )
             }
-            .searchable(text: $searchText, prompt: "Search expenses")
+            .searchable(text: $searchText, isPresented: $isSearching, prompt: "Search expenses")
+            .macCommands(new: {
+                                expenseBeingEdited = nil
+                                showingEditor = true
+                            },
+                         refresh: { Task { await refresh(full: true) } },
+                         find: $isSearching)
             .refreshable { await refresh(full: true) }
             .task { await refresh(full: false) }
             .task(id: selectedYear) { await store.loadSummary(year: selectedYear) }

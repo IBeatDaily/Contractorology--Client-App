@@ -73,9 +73,12 @@ final class PushManager {
             status = await center.notificationSettings().authorizationStatus
         }
         authorization = status
+        #if !targetEnvironment(macCatalyst)
+        // The Mac app has no push (only local reminders, like overdue invoices).
         if isAllowed {
             UIApplication.shared.registerForRemoteNotifications()
         }
+        #endif
     }
 
     /// Re-reads the permission (it may have been changed in iOS Settings).

@@ -1,5 +1,9 @@
 import SwiftUI
 
+#if targetEnvironment(macCatalyst) && !ADMIN
+#error("Only the admin build (the Contractorology Admin scheme) runs on the Mac.")
+#endif
+
 @main
 struct MyApp: App {
     #if ADMIN
@@ -18,6 +22,12 @@ struct MyApp: App {
             RootView()
                 .environment(session)
                 .tint(Brand.tint)
+                #if targetEnvironment(macCatalyst)
+                .background(MacWindowMinimumSize())
+                #endif
         }
+        #if targetEnvironment(macCatalyst)
+        .commands { AdminMacCommands() }
+        #endif
     }
 }

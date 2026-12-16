@@ -123,47 +123,7 @@ struct AdminTabView: View {
     @State private var jobs = JobsListModel()
 
     var body: some View {
-        TabView(selection: $tab) {
-            NavigationStack(path: $deliveriesPath) {
-                AdminJobsListView { deliveryID in
-                    // A tapped notification: show the Deliveries tab with that delivery (or just the list).
-                    tab = .deliveries
-                    var path = NavigationPath()
-                    if let deliveryID { path.append(DeliveryRoute(id: deliveryID)) }
-                    deliveriesPath = path
-                }
-                .appDestinations(isAdmin: true)
-            }
-            .tabItem { Label("Deliveries", systemImage: "shippingbox") }
-            .badge(jobs.newCount)
-            .tag(Tab.deliveries)
-
-            NavigationStack {
-                CustomersView()
-                    .appDestinations(isAdmin: true)
-            }
-            .tabItem { Label("Customers", systemImage: "building.2") }
-            .badge(session.inviteRequests.requests.count)
-            .tag(Tab.customers)
-
-            NavigationStack {
-                InvoicesView()
-                    .appDestinations(isAdmin: true)
-            }
-            .tabItem { Label("Invoices", systemImage: "doc.text") }
-            .tag(Tab.invoices)
-
-            ExpensesView()
-                .tabItem { Label("Expenses", systemImage: "creditcard") }
-                .tag(Tab.expenses)
-
-            NavigationStack {
-                MoreView()
-            }
-            .tabItem { Label("More", systemImage: "ellipsis.circle") }
-            .badge(Outbox.shared.blockedCount)
-            .tag(Tab.more)
-        }
+        layout
         .environment(jobs)
         // Keep the cached client list and invite requests fresh: on launch and whenever the app
         // comes back to the foreground.
@@ -180,6 +140,136 @@ struct AdminTabView: View {
                 LiveDayManager.shared.saveNow()
                 Outbox.shared.process()
             }
+        }
+    }
+
+    // MARK: Layout
+
+    #if targetEnvironment(macCatalyst)
+    /// The Mac: a sidebar instead of the bottom tabs. Mileage and the Outbox get their own rows there.
+    private enum MacSection: String, CaseIterable, Identifiable {
+        case deliveries, customers, invoices, expenses, mileage, outbox, settings
+        var id: String { rawValue }
+
+        var title: String {
+            switch self {
+            case .deliveries: "Deliveries"
+            case .customers: "Customers"
+            case .invoices: "Invoices"
+            case .expenses: "Expenses"
+            case .mileage: "Mileage"
+            case .outbox: "Outbox"
+            case .settings: "Settings"
+            }
+        }
+
+        var symbol: String {
+            switch self {
+            case .deliveries: "shippingbox"
+            case .customers: "building.2"
+            case .invoices: "doc.text"
+            case .expenses: "creditcard"
+            case .mileage: "road.lanes"
+            case .outbox: "tray.and.arrow.up"
+            case .settings: "gearshape"
+            }
+        }
+    }
+
+    @State private var macSection: MacSection? = .deliveries
+
+    private var layout: some View {
+        NavigationSplitView {
+            List(selection: $macSection) {
+                ForEach(MacSection.allCases) { section in
+                    Label(section.title, systemImage: section.symbol)
+                        .badge(macBadge(section))
+                        .tag(section)
+                }
+            }
+            .navigationTitle("Contractorology")
+            .navigationSplitViewColumnWidth(min: 190, ideal: 220, max: 280)
+        } detail: {
+            switch macSection ?? .deliveries {
+            case .deliveries: deliveriesStack
+            case .customers: customersStack
+            case .invoices: invoicesStack
+            case .expenses: ExpensesView()
+            case .mileage: NavigationStack { MileageView() }
+            case .outbox: NavigationStack { OutboxView() }
+            case .settings: NavigationStack { MoreView() }
+            }
+        }
+    }
+
+    private func macBadge(_ section: MacSection) -> Int {
+        switch section {
+        case .deliveries: jobs.newCount
+        case .customers: session.inviteRequests.requests.count
+        case .outbox: Outbox.shared.count
+        default: 0
+        }
+    }
+
+    /// A tapped notification (or the Deliveries list) asks for the Deliveries section.
+    private func showDeliveries() { macSection = .deliveries }
+    #else
+    private var layout: some View {
+        TabView(selection: $tab) {
+            deliveriesStack
+                .tabItem { Label("Deliveries", systemImage: "shippingbox") }
+                .badge(jobs.newCount)
+                .tag(Tab.deliveries)
+
+            customersStack
+                .tabItem { Label("Customers", systemImage: "building.2") }
+                .badge(session.inviteRequests.requests.count)
+                .tag(Tab.customers)
+
+            invoicesStack
+                .tabItem { Label("Invoices", systemImage: "doc.text") }
+                .tag(Tab.invoices)
+
+            ExpensesView()
+                .tabItem { Label("Expenses", systemImage: "creditcard") }
+                .tag(Tab.expenses)
+
+            NavigationStack {
+                MoreView()
+            }
+            .tabItem { Label("More", systemImage: "ellipsis.circle") }
+            .badge(Outbox.shared.blockedCount)
+            .tag(Tab.more)
+        }
+    }
+
+    private func showDeliveries() { tab = .deliveries }
+    #endif
+
+    private var deliveriesStack: some View {
+        NavigationStack(path: $deliveriesPath) {
+            AdminJobsListView { deliveryID in
+                // A tapped notification: show the Deliveries tab with that delivery (or just the list).
+                showDeliveries()
+                var path = NavigationPath()
+                if let deliveryID { path.append(DeliveryRoute(id: deliveryID)) }
+                deliveriesPath = path
+            }
+            .appDestinations(isAdmin: true)
+        }
+    }
+
+    private var customersStack: some View {
+        NavigationStack {
+            CustomersView()
+                .appDestinations(isAdmin: true)
+        }
+    }
+
+    private var invoicesStack: some View {
+        NavigationStack {
+            InvoicesView()
+                .appDestinations(isAdmin: true)
         }
     }
 

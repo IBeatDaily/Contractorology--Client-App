@@ -96,7 +96,11 @@ struct AddExpenseView: View {
                     Text("Receipt")
                 } footer: {
                     if receiptFileName == nil && !isProcessingReceipt {
-                        Text("Attach a receipt from camera, photo library, or files. We'll automatically scan and fill in the amount, merchant, and date.")
+                        #if targetEnvironment(macCatalyst)
+                    Text("Attach a receipt from your photo library or files. We'll automatically scan and fill in the amount, merchant, and date.")
+                    #else
+                    Text("Attach a receipt from camera, photo library, or files. We'll automatically scan and fill in the amount, merchant, and date.")
+                    #endif
                     }
                 }
             }
@@ -295,6 +299,8 @@ struct AddExpenseView: View {
 
     @ViewBuilder
     private var receiptSourceButtons: some View {
+        #if !targetEnvironment(macCatalyst)
+        // The scanner and camera are iPhone only; the Mac adds receipts from Photos or a file.
         if VNDocumentCameraViewController.isSupported {
             Button {
                 DispatchQueue.main.async { activeScannerSheet = .documentScanner }
@@ -309,6 +315,7 @@ struct AddExpenseView: View {
                 Label("Take Photo", systemImage: "camera")
             }
         }
+        #endif
         Button {
             DispatchQueue.main.async { showingPhotoPicker = true }
         } label: {

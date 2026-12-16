@@ -773,6 +773,14 @@ struct PhotosSectionContent: View {
     private let columns = [GridItem(.adaptive(minimum: 96), spacing: 8)]
 
     var body: some View {
+        #if targetEnvironment(macCatalyst)
+        // Viewing only on the Mac: photos are taken with the iPhone app.
+        pendingDialogs(
+            Label("Photos are taken with the iPhone app.", systemImage: "iphone")
+                .font(.subheadline)
+                .foregroundStyle(Brand.secondaryText)
+        )
+        #else
         pendingDialogs(
             Button(action: onAdd) {
                 Label("Add Photos", systemImage: "camera.fill")
@@ -781,6 +789,7 @@ struct PhotosSectionContent: View {
             .padding(.vertical, 4)
             .accessibilityIdentifier("addPhotosButton")
         )
+        #endif
 
         if photos.isEmpty && pending.isEmpty {
             Text("No photos yet")

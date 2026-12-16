@@ -2,6 +2,12 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
+	<key>NSCameraUsageDescription</key>
+	<string>The camera is used to take photos that are attached to the delivery as proof of pickup and delivery, and to scan and attach receipts to your expenses.</string>
+	<key>NSLocationAlwaysAndWhenInUseUsageDescription</key>
+	<string>Contractorology uses your location during an active work day so the customer you select can see your truck on a map, and to count the day's miles, including while the phone is locked.</string>
+	<key>NSLocationWhenInUseUsageDescription</key>
+	<string>Contractorology uses your location during an active work day so the customer you select can see your truck on a map, and to count the day's miles.</string>
 	<key>UIBackgroundModes</key>
 	<array>
 		<string>location</string>

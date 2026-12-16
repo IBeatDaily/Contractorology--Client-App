@@ -107,6 +107,7 @@ struct MileageView: View {
             }
         }
         .refreshable { await load() }
+        .macCommands(new: { editing = .add }, refresh: { Task { await load() } })
         .task { await load() }
         .onChange(of: Outbox.shared.completionTick) { _, _ in
             // A queued Confirm miles (or a work day upload) reached the server.

@@ -163,6 +163,10 @@ final class LiveDayManager {
     /// From `didFinishLaunching` (iOS may have relaunched the app in the background) and after login:
     /// carry on sharing and counting if a day is running.
     func resumeAfterLaunch() {
+        #if targetEnvironment(macCatalyst)
+        // The work day is iPhone only.
+        return
+        #else
         // The file work (reading every route point) only needs doing once per launch, not again after login.
         if !didPrepareFiles {
             didPrepareFiles = true
@@ -171,6 +175,7 @@ final class LiveDayManager {
         }
         checkCutoff()
         applyTracking()
+        #endif
     }
 
     /// Logout: stop GPS (the day itself stays saved and carries on after the next login).
@@ -186,6 +191,9 @@ final class LiveDayManager {
     /// `GET /admin/live-day`: refreshes the "Who is today for?" list, and catches up with the server's day
     /// when nothing is waiting in the outbox (for example a day started on another phone).
     func refresh() async {
+        #if targetEnvironment(macCatalyst)
+        return
+        #else
         guard api.token != nil else { return }
         let countBefore = changeCount
         guard let response: LiveDayResponse = try? await api.send(.get, "/admin/live-day") else { return }
@@ -213,6 +221,7 @@ final class LiveDayManager {
         } else {
             await adopt(response.liveDay)
         }
+        #endif
     }
 
     /// The day ended somewhere else. Stops GPS, sharing, the cutoff timer and the reminder, and forgets the

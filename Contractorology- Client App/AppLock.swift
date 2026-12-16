@@ -33,8 +33,27 @@ final class AppLock {
     /// The lock only applies when the setting is on and someone is logged in.
     private var isActive: Bool {
         let enabled = UserDefaults.standard.object(forKey: Self.settingKey) as? Bool ?? true
-        return enabled && APIClient.shared.token != nil
+        return enabled && APIClient.shared.token != nil && Self.isAvailable
     }
+
+    /// On the Mac the lock needs Touch ID or a Mac login password; without either it's off and its
+    /// setting is hidden. Always true on iPhone (a phone with no passcode is handled in `unlock()`).
+    static var isAvailable: Bool {
+        #if targetEnvironment(macCatalyst)
+        LAContext().canEvaluatePolicy(.deviceOwnerAuthentication, error: nil)
+        #else
+        true
+        #endif
+    }
+
+    #if targetEnvironment(macCatalyst)
+    /// "Touch ID" on a Mac that has it, otherwise "Mac Password".
+    static var macMethodName: String {
+        let context = LAContext()
+        _ = context.canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, error: nil)
+        return context.biometryType == .touchID ? "Touch ID" : "Mac Password"
+    }
+    #endif
 
     private init() {}
 
@@ -66,6 +85,12 @@ final class AppLock {
             observe(name) { lock, scene in
                 guard let scene else { return }
                 lock.relockIfNeeded()
+                #if targetEnvironment(macCatalyst)
+                // A Mac app rarely goes to the background, so time away starts when it stops being in front.
+                if name == UIScene.willDeactivateNotification || name == UIScene.didEnterBackgroundNotification {
+                    lock.backgroundedAt = lock.backgroundedAt ?? Date()
+                }
+                #endif
                 lock.updateCover(for: scene, inFront: false)
             }
         }
@@ -99,7 +124,11 @@ final class AppLock {
                 // No passcode on this device: there's no way to unlock, so don't lock the user out.
                 setUnlocked()
             } else {
+                #if targetEnvironment(macCatalyst)
+                message = "\(Self.macMethodName) isn't available right now. Try again."
+                #else
                 message = "Face ID isn't available right now. Try again."
+                #endif
             }
             return
         }
@@ -146,7 +175,12 @@ final class AppLock {
     }
 
     private func updateCover(for scene: UIWindowScene, inFront: Bool) {
+        #if targetEnvironment(macCatalyst)
+        // On the Mac the window stays visible behind other apps; it's only covered when locked.
+        let covered = isActive && isLocked
+        #else
         let covered = isActive && (isLocked || !inFront)
+        #endif
         let key = ObjectIdentifier(scene)
 
         guard covered else {
@@ -192,7 +226,11 @@ private struct LockCoverView: View {
                     } label: {
                         HStack {
                             if lock.isAuthenticating { ProgressView().tint(Brand.navy) }
+                            #if targetEnvironment(macCatalyst)
+                            Label("Unlock", systemImage: AppLock.macMethodName == "Touch ID" ? "touchid" : "lock.open")
+                            #else
                             Label("Unlock", systemImage: "faceid")
+                            #endif
                         }
                     }
                     .buttonStyle(LimeButtonStyle())

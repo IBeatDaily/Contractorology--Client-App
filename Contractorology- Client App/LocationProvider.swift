@@ -23,6 +23,10 @@ final class LocationProvider: NSObject, CLLocationManagerDelegate {
 
     /// Returns the phone's current location, or nil after `timeout` if none is available.
     func currentLocation(timeout: Duration = .seconds(5)) async -> CLLocation? {
+        #if targetEnvironment(macCatalyst)
+        // No GPS on the Mac app.
+        return nil
+        #else
         // A fix from the last minute is good enough and instant.
         if let recent = manager.location, abs(recent.timestamp.timeIntervalSinceNow) < 60 {
             return recent
@@ -47,6 +51,7 @@ final class LocationProvider: NSObject, CLLocationManagerDelegate {
                 self?.resume(id, with: self?.fallbackLocation)
             }
         }
+        #endif
     }
 
     /// A cached fix from the last 10 minutes, used when a fresh one is slow.

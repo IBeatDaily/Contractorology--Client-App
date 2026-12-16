@@ -39,6 +39,10 @@ final class SharedLocationManager {
 
     /// Starts (or keeps) GPS running for `client`.
     func start(_ client: Client, onLocation: @escaping (CLLocation) -> Void) {
+        #if targetEnvironment(macCatalyst)
+        // No GPS on the Mac app.
+        return
+        #else
         handlers[client] = onLocation
 
         if manager.authorizationStatus == .notDetermined {
@@ -65,6 +69,7 @@ final class SharedLocationManager {
                 try? await Task.sleep(for: .seconds(5))
             }
         }
+        #endif
     }
 
     /// Stops GPS for `client`. GPS and the background session really stop only when no one else is using them.

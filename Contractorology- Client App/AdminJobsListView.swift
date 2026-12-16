@@ -208,6 +208,8 @@ struct AdminJobsListView: View {
     @State private var clientFilterID: String?
     /// A short note when a tapped notification's delivery couldn't be opened.
     @State private var tapNotice: String?
+    /// The search field is active (Find, ⌘F, on the Mac).
+    @State private var isSearching = false
 
     private struct FetchKey: Equatable {
         let filter: JobsListModel.Filter
@@ -240,9 +242,13 @@ struct AdminJobsListView: View {
         // Large titles vanish on the navy bar after the list updates; the inline title is reliable.
         .navigationBarTitleDisplayMode(.inline)
         .brandNavigationBar()
-        .searchable(text: $model.query, placement: .navigationBarDrawer(displayMode: .always),
+        .searchable(text: $model.query, isPresented: $isSearching,
+                    placement: .navigationBarDrawer(displayMode: .always),
                     prompt: "Number, PO, job site, address")
         .refreshable { await model.refresh() }
+        .macCommands(new: { showNewDelivery = true },
+                     refresh: { Task { await model.refresh() } },
+                     find: $isSearching)
         .toolbar {
             ToolbarItem(placement: .primaryAction) {
                 Button {
@@ -329,7 +335,10 @@ struct AdminJobsListView: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .onTapGesture { self.tapNotice = nil }
             }
+            #if !targetEnvironment(macCatalyst)
+            // The work day (GPS miles and location sharing) is iPhone only.
             LiveDayBar { liveDaySheet = $0 }
+            #endif
             JobFilterBar(selection: $model.filter, newCount: model.newCount)
             if clientFilterID != nil || clientOptions.count > 1 {
                 clientFilterMenu

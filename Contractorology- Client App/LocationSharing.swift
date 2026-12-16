@@ -134,6 +134,10 @@ final class LocationSharing {
     // MARK: - Start / stop
 
     func start() {
+        #if targetEnvironment(macCatalyst)
+        // Location sharing is iPhone only.
+        return
+        #else
         guard !isSharing else { return }
         isSharing = true
         generation += 1
@@ -144,6 +148,7 @@ final class LocationSharing {
             guard let self, self.isSharing, self.generation == session else { return }
             self.handle(location)
         }
+        #endif
     }
 
     /// Ends live updates. GPS and the blue location pill go away unless the mileage counter is running.

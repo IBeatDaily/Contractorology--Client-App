@@ -19,6 +19,16 @@ struct MoreView: View {
 
     var body: some View {
         List {
+            #if targetEnvironment(macCatalyst)
+            // Mileage and the Outbox are in the Mac sidebar. No push or location sharing on the Mac.
+            Section {
+                NavigationLink { FinanceSettingsView() } label: {
+                    Label("Invoices & Expenses", systemImage: "building.columns")
+                }
+                .accessibilityIdentifier("financeSettingsLink")
+            }
+            .brandRow()
+            #else
             Section {
                 NavigationLink { MileageView() } label: {
                     Label("Mileage", systemImage: "road.lanes")
@@ -54,7 +64,19 @@ struct MoreView: View {
             notificationsSection
 
             locationSharingSection
+            #endif
 
+            #if targetEnvironment(macCatalyst)
+            if AppLock.isAvailable {
+                Section {
+                    Toggle("Require \(AppLock.macMethodName)", isOn: $requireFaceID)
+                        .accessibilityIdentifier("requireFaceIDToggle")
+                } footer: {
+                    Text("Asks for Touch ID or your Mac password when the app opens and after 5 minutes away. Uploads keep working while it's locked.")
+                }
+                .brandRow()
+            }
+            #else
             Section {
                 Toggle("Require Face ID", isOn: $requireFaceID)
                     .frame(minHeight: 44)
@@ -63,6 +85,7 @@ struct MoreView: View {
                 Text("Asks for Face ID or your passcode when the app opens and after 5 minutes away. It covers everything, including open sheets and alerts. Tracking, uploads and notifications keep working while it's locked.")
             }
             .brandRow()
+            #endif
 
             Section {
                 NavigationLink { BackupsView() } label: {
@@ -76,7 +99,7 @@ struct MoreView: View {
         }
         .listStyle(.insetGrouped)
         .brandListBackground()
-        .navigationTitle("More")
+        .navigationTitle(MacApp.isMac ? "Settings" : "More")
         .brandNavigationBar()
         .task { await push.refreshAuthorization() }
         .onChange(of: scenePhase) { _, phase in

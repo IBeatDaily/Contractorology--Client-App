@@ -11,6 +11,8 @@ struct CustomersView: View {
     @Environment(AppSession.self) private var session
 
     @State private var search = ""
+    /// The search field is active (Find, ⌘F, on the Mac).
+    @State private var isSearching = false
     @State private var showArchived = false
     @State private var loadingArchived = false
     @State private var archivedError: String?
@@ -45,7 +47,17 @@ struct CustomersView: View {
         // Large titles vanish on the navy bar after the list updates; the inline title is reliable.
         .navigationBarTitleDisplayMode(.inline)
         .brandNavigationBar()
-        .searchable(text: $search, prompt: "Name, contact, email or phone")
+        .searchable(text: $search, isPresented: $isSearching, prompt: "Name, contact, email or phone")
+        .macCommands(new: { form = .add(prefillName: "") },
+                     refresh: {
+                         Task {
+                             async let requests: Void = requestStore.refresh()
+                             await store.refresh()
+                             if showArchived { await loadArchived() }
+                             await requests
+                         }
+                     },
+                     find: $isSearching)
         .task {
             async let requests: Void = requestStore.refresh()
             await store.refresh()

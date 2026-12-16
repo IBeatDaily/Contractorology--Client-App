@@ -62,6 +62,8 @@ struct OutboxView: View {
             }
         }
         .navigationTitle("Outbox")
+        // ⌘R on the Mac: try sending everything waiting now.
+        .macCommands(refresh: { Outbox.shared.resume() })
         .brandNavigationBar()
         .confirmationDialog(
             "Discard this change?",

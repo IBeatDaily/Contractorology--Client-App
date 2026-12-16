@@ -317,7 +317,8 @@ struct AdminDeliveryDetailView: View {
     }
 
     private func primaryAction(for delivery: Delivery) -> PrimaryAction? {
-        if delivery.statusKind == .accepted && !delivery.isTracking {
+        // Start driving shares the phone's location, so the Mac goes straight to the next status.
+        if delivery.statusKind == .accepted && !delivery.isTracking && !MacApp.isMac {
             return .startDriving
         }
         return delivery.statusKind.next.map { .advance($0) }
@@ -476,6 +477,16 @@ struct AdminDeliveryDetailView: View {
             } label: {
                 Label("Set Final Price", systemImage: "dollarsign.circle")
             }
+            #if targetEnvironment(macCatalyst)
+            // Location sharing is iPhone only, but a phone's sharing can still be turned off from here.
+            if model.delivery?.isTracking == true {
+                Button(role: .destructive) {
+                    setTracking(false)
+                } label: {
+                    Label("Stop sharing", systemImage: "location.slash.fill")
+                }
+            }
+            #else
             if model.delivery?.isTracking == true {
                 Button(role: .destructive) {
                     setTracking(false)
@@ -490,6 +501,7 @@ struct AdminDeliveryDetailView: View {
                     Label("Share live location", systemImage: "location.fill")
                 }
             }
+            #endif
             Button {
                 showEdit = true
             } label: {
@@ -540,7 +552,7 @@ struct AdminDeliveryDetailView: View {
     private func startDeliver(checkPhotos: Bool, afterDialog: Bool) {
         guard let delivery = model.delivery else { return }
 
-        if checkPhotos && !model.hasDropoffPhotos {
+        if checkPhotos && !model.hasDropoffPhotos && !MacApp.isMac {
             present(afterDialog: afterDialog) { showPhotoReminder = true }
         } else if delivery.needsSignature {
             present(afterDialog: afterDialog) { showSignatureChoice = true }
@@ -712,11 +724,13 @@ struct AdminDeliveryDetailView: View {
                 isPresented: v.$showSignatureChoice,
                 titleVisibility: .visible
             ) {
+                #if !targetEnvironment(macCatalyst)
                 Button("Get Signature") {
                     v.present(afterDialog: true) {
                         v.signatureRequest = SignatureRequest(deliverAfter: true)
                     }
                 }
+                #endif
                 Button("Deliver Without Signature", role: .destructive) {
                     v.textInput = ""
                     v.present(afterDialog: true) { v.showUnsignedReason = true }
@@ -1150,6 +1164,9 @@ private struct SignatureSummary: View {
 
         statusLine
 
+        #if targetEnvironment(macCatalyst)
+        // The signature pad is iPhone only; the Mac shows signatures taken on the phone.
+        #else
         if delivery.statusKind != .cancelled {
             Button(action: onCapture) {
                 Label(delivery.isSigned ? "Redo Signature" : "Get Signature", systemImage: "signature")
@@ -1158,6 +1175,7 @@ private struct SignatureSummary: View {
             .padding(.vertical, 4)
             .accessibilityIdentifier("signatureButton")
         }
+        #endif
     }
 
     @ViewBuilder

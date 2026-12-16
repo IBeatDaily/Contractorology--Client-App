@@ -83,6 +83,8 @@ struct InvoicesView: View {
     @State private var recentlyDeleted: InvoiceStore.DeletedDraft?
     /// A new or duplicated invoice to open in the editor.
     @State private var openDraft: InvoiceDraft?
+    /// The search field is active (Find, ⌘F, on the Mac).
+    @State private var isSearching = false
     @State private var errorMessage: String?
 
     private var store: InvoiceStore { .shared }
@@ -170,7 +172,10 @@ struct InvoicesView: View {
         // Large titles vanish on the navy bar after the list updates; the inline title is reliable.
         .navigationBarTitleDisplayMode(.inline)
         .brandNavigationBar()
-        .searchable(text: $search, prompt: "Search invoice #, client, reference, notes")
+        .searchable(text: $search, isPresented: $isSearching, prompt: "Search invoice #, client, reference, notes")
+        .macCommands(new: { openDraft = .new() },
+                     refresh: { Task { await refresh(full: true) } },
+                     find: $isSearching)
         .toolbar {
             ToolbarItem(placement: .primaryAction) {
                 Button("New invoice", systemImage: "plus") { openDraft = .new() }

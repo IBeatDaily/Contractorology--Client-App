@@ -13,8 +13,13 @@ enum DeviceName {
     }
 
     /// A readable model name from the hardware identifier, falling back to "iPhone" (or "iPad").
+    /// The Mac app (admin only) is just "Mac".
     static var model: String {
+        #if targetEnvironment(macCatalyst)
+        "Mac"
+        #else
         names[identifier] ?? (identifier.hasPrefix("iPad") ? "iPad" : "iPhone")
+        #endif
     }
 
     /// The hardware model identifier, like "iPhone14,7". On the Simulator, the simulated device's.
