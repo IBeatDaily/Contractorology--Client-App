@@ -9,6 +9,9 @@ struct MyApp: App {
     #if ADMIN
     /// Admin build: background launches (work day GPS), the push token and notification taps.
     @UIApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
+    #else
+    /// Customer build: the push token and pickup and delivery notification taps.
+    @UIApplicationDelegateAdaptor(CustomerAppDelegate.self) private var appDelegate
     #endif
     @State private var session = AppSession.shared
 

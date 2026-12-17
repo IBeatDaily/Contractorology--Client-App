@@ -24,6 +24,9 @@ struct AccountView: View {
     @State private var deleting = false
     @State private var confirmLogout = false
     @State private var filled = false
+    /// Pickup and delivery alerts (customer logins only), mirrors `user.delivery_alerts`.
+    @State private var deliveryAlerts = true
+    @State private var savingAlerts = false
     /// Require Face ID, on by default. See `AppLock`.
     @AppStorage(AppLock.settingKey) private var requireFaceID = true
 
@@ -105,6 +108,10 @@ struct AccountView: View {
                 Text("At least 8 characters. Other devices will be logged out.")
             }
             .brandRow()
+
+            if !isAdmin {
+                deliveryAlertsSection
+            }
 
             #if ADMIN
             // The admin's Require Face ID toggle is under More (same setting).
@@ -206,6 +213,21 @@ struct AccountView: View {
         }
     }
 
+    private var deliveryAlertsSection: some View {
+        Section {
+            Toggle(isOn: Binding(get: { deliveryAlerts }, set: { on in Task { await saveDeliveryAlerts(on) } })) {
+                HStack {
+                    Text("Pickup and delivery alerts")
+                    if savingAlerts { Spacer(); ProgressView() }
+                }
+            }
+            .disabled(savingAlerts)
+        } footer: {
+            Text("A notification and email when your company's deliveries are picked up and delivered.")
+        }
+        .brandRow()
+    }
+
     private var faceIDSection: some View {
         Section {
             Toggle("Require Face ID", isOn: $requireFaceID)
@@ -224,6 +246,28 @@ struct AccountView: View {
     private func fillFromUser() {
         name = user?.name ?? ""
         phone = user?.phone ?? ""
+        deliveryAlerts = user?.deliveryAlerts?.value ?? true
+    }
+
+    /// `PATCH /me` `{ "delivery_alerts": ... }`. The switch flips right away and goes back if saving fails.
+    private func saveDeliveryAlerts(_ on: Bool) async {
+        let previous = deliveryAlerts
+        deliveryAlerts = on
+        savingAlerts = true
+        defer { savingAlerts = false }
+        do {
+            let updated = try await session.api.updateDeliveryAlerts(on)
+            session.updateUser(updated)
+            deliveryAlerts = updated.deliveryAlerts?.value ?? on
+        } catch {
+            deliveryAlerts = previous
+            errorMessage = userMessage(for: error)
+            return
+        }
+        #if !ADMIN
+        // Turning alerts on after "Not now": show the iOS prompt so the pushes can actually arrive.
+        if on { await PushManager.shared.requestPermission() }
+        #endif
     }
 
     private func saveProfile() async {

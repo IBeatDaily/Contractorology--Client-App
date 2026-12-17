@@ -49,6 +49,8 @@ nonisolated struct User: Codable, Hashable, Sendable {
     let companyName: String?
     /// Whether two step login is turned on. Optional so responses from older servers still decode.
     var twoStep: FlexBool? = nil
+    /// Customer logins: pushes and emails when a delivery is picked up or delivered. Missing means on.
+    var deliveryAlerts: FlexBool? = nil
 
     var roleKind: UserRole { UserRole(rawValue: role ?? "") ?? .unknown }
 }
@@ -1039,6 +1041,11 @@ final class APIClient {
 
     func updateMe(name: String, phone: String) async throws -> User {
         try await send("PATCH", "/me", body: ["name": name, "phone": phone], as: UserEnvelope.self).user
+    }
+
+    /// `PATCH /me` `{ "delivery_alerts": true or false }`: the Pickup and delivery alerts switch.
+    func updateDeliveryAlerts(_ on: Bool) async throws -> User {
+        try await send("PATCH", "/me", body: ["delivery_alerts": on], as: UserEnvelope.self).user
     }
 
     func changePassword(current: String, new: String) async throws {

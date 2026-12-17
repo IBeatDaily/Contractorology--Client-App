@@ -76,6 +76,8 @@ final class AppSession {
             phase = .loggedIn(user)
             #if ADMIN
             didLogIn(user)
+            #else
+            didLogInCustomer()
             #endif
         } catch let error as APIError where error.status == 401 {
             phase = .loggedOut
@@ -110,6 +112,8 @@ final class AppSession {
         phase = .loggedIn(response.user)
         #if ADMIN
         didLogIn(response.user)
+        #else
+        didLogInCustomer()
         #endif
     }
 
@@ -122,12 +126,10 @@ final class AppSession {
 
     /// POST /auth/logout, then forget the token either way.
     func logout() async {
-        #if ADMIN
         // Unregister this phone's push token while the login token still works. A notification tapped
         // earlier shouldn't open after someone else logs in here.
         await PushManager.shared.unregister()
         PushManager.shared.pendingTap = nil
-        #endif
         try? await api.logout()
         signOutLocally()
     }
@@ -149,10 +151,11 @@ final class AppSession {
         ImageLoader.shared.clear()
         APIClient.clearDownloads()
         RememberedPickup.clear()
-        #if ADMIN
-        // Stop GPS and forget the push registration. Waiting outbox changes and the work day are kept and
-        // carry on after the next login, like the driver app.
+        // Forget the push registration.
         PushManager.shared.didLogOut()
+        #if ADMIN
+        // Stop GPS. Waiting outbox changes and the work day are kept and
+        // carry on after the next login, like the driver app.
         LocationSharing.shared.stop()
         LiveDayManager.shared.pauseForLogout()
         Self.cachedAdmin = nil
@@ -165,6 +168,14 @@ final class AppSession {
         AdminNoticeRouter.shared.clear()
         #endif
     }
+
+    #if !ADMIN
+    /// A customer is logged in: register for pickup and delivery pushes (the first time, after a short
+    /// explanation). Runs on every launch too, since push tokens can change.
+    private func didLogInCustomer() {
+        Task { await PushManager.shared.setUpAfterLogin() }
+    }
+    #endif
 
     #if ADMIN
     // MARK: Admin: driver work after login

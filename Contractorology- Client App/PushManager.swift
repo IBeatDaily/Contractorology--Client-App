@@ -1,6 +1,5 @@
-#if ADMIN
-// Admin build only (the "Contractorology Admin" scheme). Not compiled into the customer app.
-// Brought over from the driver app (Features/Push/PushManager.swift).
+// Used by both builds. The admin build asks for permission right after login; the customer build first
+// explains what the alerts are for (once), then asks. Brought over from the driver app (Features/Push/PushManager.swift).
 
 import Observation
 import UIKit
@@ -11,9 +10,16 @@ import UserNotifications
 final class PushManager {
     static let shared = PushManager()
 
-    /// The running app's real bundle id (`com.brandonkoch.Contractorology.admin` in the admin build), which
-    /// the server uses as the APNs topic. The fallback is only for the impossible case of no bundle id.
+    /// The running app's real bundle id (`com.brandonkoch.Contractorology.admin` in the admin build,
+    /// `com.brandonkoch.Contractorology` in the customer build), which the server uses as the APNs topic.
+    /// The fallback is only for the impossible case of no bundle id.
+    #if ADMIN
     static let bundleID = Bundle.main.bundleIdentifier ?? "com.brandonkoch.Contractorology.admin"
+    #else
+    static let bundleID = Bundle.main.bundleIdentifier ?? "com.brandonkoch.Contractorology"
+    /// UserDefaults key: the customer was already shown the notification explanation on this device.
+    static let askedPermissionKey = "customerPushExplained"
+    #endif
     /// UserDefaults key for the APNs token (hex) last registered with the server, needed to unregister on logout.
     static let deviceTokenKey = "apnsDeviceToken"
 
@@ -30,6 +36,10 @@ final class PushManager {
     /// What a tapped notification asked to open. The admin Deliveries list handles it once it's showing and
     /// its list has loaded, so a cold launch from a notification waits through login and the first load.
     var pendingTap: PendingNotificationTap?
+    #if !ADMIN
+    /// Customer build: show the short explanation before the iOS permission prompt (only ever once).
+    private(set) var showPermissionExplanation = false
+    #endif
 
     /// `sandbox` or `production`, read from the app's embedded provisioning profile: a profile with
     /// `aps-environment = development` (builds installed from Xcode) gets sandbox tokens; App Store and
@@ -64,6 +74,7 @@ final class PushManager {
 
     // MARK: - Permission and registration
 
+    #if ADMIN
     /// After login (and on every launch while logged in): ask permission if needed, then register with APNs.
     /// iOS answers with a device token in the app delegate, which is then sent to the server.
     func setUpAfterLogin() async {
@@ -81,6 +92,44 @@ final class PushManager {
         }
         #endif
     }
+    #else
+    /// Customer build, after login (and on every launch while logged in). Never shows the iOS prompt
+    /// without warning: if permission was never asked, the explanation is flagged (shown by
+    /// `CustomerTabView`, once per device); if it's already allowed, register with APNs so the token
+    /// stays current. iOS answers with a device token in the app delegate, which is then sent to the server.
+    func setUpAfterLogin() async {
+        let status = await UNUserNotificationCenter.current().notificationSettings().authorizationStatus
+        authorization = status
+        if status == .notDetermined {
+            showPermissionExplanation = !UserDefaults.standard.bool(forKey: Self.askedPermissionKey)
+        } else if isAllowed {
+            UIApplication.shared.registerForRemoteNotifications()
+        }
+    }
+
+    /// The customer answered the explanation. Either way it isn't shown again; "Turn on" shows the iOS prompt.
+    func answerPermissionExplanation(allow: Bool) async {
+        showPermissionExplanation = false
+        UserDefaults.standard.set(true, forKey: Self.askedPermissionKey)
+        guard allow else { return }
+        await requestPermission()
+    }
+
+    /// Shows the iOS prompt if it was never shown (for example after "Not now", when the customer turns
+    /// on Pickup and delivery alerts), then registers with APNs if allowed.
+    func requestPermission() async {
+        let center = UNUserNotificationCenter.current()
+        if await center.notificationSettings().authorizationStatus == .notDetermined {
+            UserDefaults.standard.set(true, forKey: Self.askedPermissionKey)
+            showPermissionExplanation = false
+            _ = try? await center.requestAuthorization(options: [.alert, .sound, .badge])
+        }
+        authorization = await center.notificationSettings().authorizationStatus
+        if isAllowed {
+            UIApplication.shared.registerForRemoteNotifications()
+        }
+    }
+    #endif
 
     /// Re-reads the permission (it may have been changed in iOS Settings).
     func refreshAuthorization() async {
@@ -102,8 +151,17 @@ final class PushManager {
     private func sendTokenToServer(_ token: String) async {
         guard api.token != nil else { return }
         do {
+            #if ADMIN
             let body = DeviceRegistration(token: token, bundleId: Self.bundleID, environment: Self.environment)
             let _: EmptyResponse = try await api.send(.post, "/devices", body: body)
+            #else
+            // Same body as the admin build's `DeviceRegistration` (the typed helpers are admin only).
+            _ = try await api.data("POST", "/devices", body: [
+                "token": token,
+                "bundle_id": Self.bundleID,
+                "environment": Self.environment,
+            ])
+            #endif
             UserDefaults.standard.set(token, forKey: Self.deviceTokenKey)
             isRegisteredWithServer = true
             registrationError = nil
@@ -117,7 +175,11 @@ final class PushManager {
     func unregister() async {
         guard let token = UserDefaults.standard.string(forKey: Self.deviceTokenKey), api.token != nil else { return }
         let encoded = token.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? token
+        #if ADMIN
         _ = try? await api.send(.delete, "/devices/\(encoded)", as: EmptyResponse.self)
+        #else
+        _ = try? await api.data("DELETE", "/devices/\(encoded)")
+        #endif
     }
 
     /// Called when signed out (by logout or a 401). A tapped notification stays saved through a 401, so it
@@ -128,6 +190,7 @@ final class PushManager {
         registrationError = nil
     }
 
+    #if ADMIN
     /// `POST /admin/test-notification`: a test push to every registered device and a test email. Returns
     /// one readable line per device (Apple's answer) plus the email result.
     func sendTestNotification() async throws -> [String] {
@@ -137,6 +200,7 @@ final class PushManager {
         }
         return result.summary(thisDevicePrefix: deviceToken.map { String($0.prefix(8)) })
     }
+    #endif
 
     // MARK: - Incoming notifications
 
@@ -240,6 +304,7 @@ struct PendingNotificationTap: Equatable {
     let target: NotificationTarget
 }
 
+#if ADMIN
 /// Body for `POST /devices`.
 nonisolated struct DeviceRegistration: Encodable, Sendable {
     let token: String

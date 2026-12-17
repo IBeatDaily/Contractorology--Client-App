@@ -111,7 +111,44 @@ struct CustomerTabView: View {
             .tabItem { Label("Account", systemImage: "person.crop.circle") }
             .tag(Tab.account)
         }
+        #if !ADMIN
+        // A tapped notification. Runs once this view is showing, so a tap that launched the app waits
+        // through login (and Face ID) first.
+        .task(id: PushManager.shared.pendingTap?.id) {
+            openTappedNotification()
+        }
+        // Asked once, before the iOS prompt, so customers know what the notifications are for.
+        .alert("Get delivery updates?", isPresented: Binding(
+            get: { PushManager.shared.showPermissionExplanation },
+            set: { _ in }
+        )) {
+            Button("Turn on notifications") {
+                Task { await PushManager.shared.answerPermissionExplanation(allow: true) }
+            }
+            Button("Not now", role: .cancel) {
+                Task { await PushManager.shared.answerPermissionExplanation(allow: false) }
+            }
+        } message: {
+            Text("We'll let you know when your delivery is picked up and when it's delivered.")
+        }
+        #endif
     }
+
+    #if !ADMIN
+    /// A notification with a `delivery_id` opens that delivery on the Deliveries tab; any other
+    /// notification just shows the Deliveries list.
+    private func openTappedNotification() {
+        let push = PushManager.shared
+        guard let tap = push.pendingTap else { return }
+        push.pendingTap = nil
+        tab = .deliveries
+        if let id = tap.target.deliveryID {
+            deliveriesPath = NavigationPath([DeliveryRoute(id: id)])
+        } else {
+            deliveriesPath = NavigationPath()
+        }
+    }
+    #endif
 }
 
 // MARK: - Admin tabs
