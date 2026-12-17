@@ -55,13 +55,43 @@ extension MileageTrip {
     var day: String { String(date.prefix(10)) }
 }
 
+/// Which trips in the mileage log belong to a weekly invoice: the invoice's client (`company_id`), or, when
+/// the invoice has no client, trips whose customer name is the invoice's Bill To name.
+nonisolated enum DayMilesMatch: Hashable, Sendable {
+    case company(String)
+    case billToName(String)
+
+    /// Changes when a different set of trips would match (reloads the miles).
+    var key: String {
+        switch self {
+        case .company(let id): "company:\(id)"
+        case .billToName(let name): "name:\(Self.normalized(name))"
+        }
+    }
+
+    func matches(_ trip: MileageTrip) -> Bool {
+        switch self {
+        case .company(let id):
+            return trip.companyId == id
+        case .billToName(let name):
+            guard let tripName = trip.companyName else { return false }
+            return Self.normalized(tripName) == Self.normalized(name)
+        }
+    }
+
+    /// Ignores case and extra spaces, so "Winsupply  portland" matches "Winsupply Portland".
+    private static func normalized(_ name: String) -> String {
+        name.split(whereSeparator: \.isWhitespace).joined(separator: " ").lowercased()
+    }
+}
+
 extension MileageSummary {
-    /// Each day's logged miles for `companyID`, keyed by `YYYY-MM-DD`. Days missing from the result have
-    /// no trips for that client.
-    func loggedMilesByDay(companyID: String) -> [String: LoggedDayMiles] {
+    /// Each day's logged miles for the matching trips, keyed by `YYYY-MM-DD`. Days missing from the result
+    /// have no trips for that client.
+    func loggedMilesByDay(_ match: DayMilesMatch) -> [String: LoggedDayMiles] {
         var confirmed: [String: Double] = [:]
         var unconfirmedDays: Set<String> = []
-        for trip in trips ?? [] where trip.companyId == companyID {
+        for trip in trips ?? [] where match.matches(trip) {
             if trip.isConfirmed {
                 confirmed[trip.day, default: 0] += trip.effectiveMiles
             } else {
@@ -75,10 +105,10 @@ extension MileageSummary {
         return result
     }
 
-    /// The client's trips on each day that have both odometer readings, oldest first.
-    func odometerTripsByDay(companyID: String) -> [String: [MileageTrip]] {
+    /// The matching trips on each day that have both odometer readings, oldest first.
+    func odometerTripsByDay(_ match: DayMilesMatch) -> [String: [MileageTrip]] {
         var result: [String: [MileageTrip]] = [:]
-        for trip in trips ?? [] where trip.companyId == companyID && trip.startOdometer != nil && trip.endOdometer != nil {
+        for trip in trips ?? [] where match.matches(trip) && trip.startOdometer != nil && trip.endOdometer != nil {
             result[trip.day, default: []].append(trip)
         }
         return result.mapValues { $0.sorted { ($0.startedAt ?? "") < ($1.startedAt ?? "") } }

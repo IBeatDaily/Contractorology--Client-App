@@ -29,12 +29,17 @@ enum LiveDaySheet: Identifiable, Hashable {
 struct LiveDayBar: View {
     let open: (LiveDaySheet) -> Void
 
+    @State private var isMoving = false
+    @State private var moveError: String?
+
     private var manager: LiveDayManager { .shared }
 
     var body: some View {
         VStack(spacing: 8) {
             if let segment = manager.openSegment {
-                if manager.isSharingLocation {
+                if manager.isDayOnOtherPhone {
+                    otherPhoneBanner(segment)
+                } else if manager.isSharingLocation {
                     runningBanner(segment)
                     if LocationSharing.shared.isLocationDenied {
                         Label("Location is off for this app, so nobody can see your truck and GPS miles aren't counted. Turn it on in iOS Settings.",
@@ -79,6 +84,83 @@ struct LiveDayBar: View {
                 .buttonStyle(.plain)
                 .accessibilityIdentifier("confirmMilesRow")
             }
+        }
+        .alert("Couldn't move the day", isPresented: Binding(
+            get: { moveError != nil },
+            set: { if !$0 { moveError = nil } }
+        )) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text(moveError ?? "")
+        }
+    }
+
+    /// The day runs on another phone: no GPS, sharing or mile count here. Any phone can still Switch or End,
+    /// and Move the day here takes it over.
+    private func otherPhoneBanner(_ segment: LiveDayManager.Segment) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                Image(systemName: "iphone.gen3")
+                    .font(.title3)
+                    .foregroundStyle(Brand.secondaryText)
+                    .accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(LiveDayText.runningOn(holder: manager.holderName,
+                                               since: manager.holderSince ?? segment.startedAt))
+                        .font(.subheadline.weight(.semibold))
+                        .fixedSize(horizontal: false, vertical: true)
+                    Text(segment.companyID == nil ? "Just you." : "For \(segment.companyName)")
+                        .font(.footnote)
+                        .foregroundStyle(Brand.secondaryText)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .accessibilityElement(children: .combine)
+            }
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 8) { otherPhoneButtons }
+                VStack(spacing: 8) {
+                    moveButton
+                    HStack(spacing: 8) {
+                        switchButton
+                        endButton
+                    }
+                }
+            }
+        }
+        .padding(12)
+        .background(Brand.card, in: RoundedRectangle(cornerRadius: 14))
+        .accessibilityIdentifier("dayOnOtherPhoneBanner")
+    }
+
+    @ViewBuilder private var otherPhoneButtons: some View {
+        moveButton
+        switchButton
+        endButton
+    }
+
+    private var moveButton: some View {
+        BarButton(title: isMoving ? "Moving…" : "Move the day here", filled: true, expands: true) {
+            moveDayHere()
+        }
+        .disabled(isMoving)
+        .accessibilityIdentifier("moveDayHereButton")
+    }
+
+    private var switchButton: some View {
+        BarButton(title: "Switch", filled: false) { open(.switchCustomer) }
+            .accessibilityIdentifier("switchDayButton")
+    }
+
+    private var endButton: some View {
+        BarButton(title: "End day", filled: false) { open(.end) }
+            .accessibilityIdentifier("endDayButton")
+    }
+
+    private func moveDayHere() {
+        isMoving = true
+        Task {
+            moveError = await manager.moveDayHere()
+            isMoving = false
         }
     }
 
@@ -129,6 +211,8 @@ struct LiveDayBar: View {
 private struct BarButton: View {
     let title: String
     let filled: Bool
+    /// Takes the width left over in its row.
+    var expands = false
     let action: () -> Void
 
     var body: some View {
@@ -138,10 +222,48 @@ private struct BarButton: View {
                 .foregroundStyle(filled ? Brand.navy : Brand.tint)
                 .lineLimit(1)
                 .padding(.horizontal, 12)
-                .frame(minHeight: 44)
+                .frame(maxWidth: expands ? .infinity : nil, minHeight: 44)
                 .background(filled ? Brand.lime : Color(.tertiarySystemFill), in: RoundedRectangle(cornerRadius: 10))
         }
         .buttonStyle(.plain)
+    }
+}
+
+/// Wording shared by the iPhone bar and the Mac's read-only work day row.
+enum LiveDayText {
+    /// "Day running on iPhone 14, Admin app since 7:02 AM" (with the date when it isn't today).
+    static func runningOn(holder: String?, since: Date) -> String {
+        let time = Fmt.pacificYMD(since) == Fmt.pacificYMD(.now) ? Fmt.pacificTime(since) : Fmt.pacificTimestamp(since)
+        return "Day running on \(holder ?? "another phone") since \(time)"
+    }
+}
+
+/// The Mac never holds the work day (it has no GPS), so it only shows the day running on the iPhone.
+struct LiveDayMacInfo: View {
+    private var manager: LiveDayManager { .shared }
+
+    var body: some View {
+        if let day = manager.serverDay, day.active {
+            HStack(spacing: 8) {
+                Image(systemName: "iphone.gen3")
+                    .font(.title3)
+                    .foregroundStyle(Brand.secondaryText)
+                    .accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(LiveDayText.runningOn(holder: day.holderName,
+                                               since: day.holderSince ?? day.startedAt ?? .now))
+                        .font(.subheadline.weight(.semibold))
+                    Text(day.companyId == nil ? "Just you." : "For \(day.companyName ?? "a customer")")
+                        .font(.footnote)
+                        .foregroundStyle(Brand.secondaryText)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .padding(12)
+            .background(Brand.card, in: RoundedRectangle(cornerRadius: 14))
+            .accessibilityElement(children: .combine)
+            .accessibilityIdentifier("macLiveDayInfo")
+        }
     }
 }
 
@@ -201,6 +323,8 @@ struct StartDaySheet: View {
     @State private var selection = LiveDayManager.shared.options.first ?? .justMe
     @State private var odometer = Fmt.editable(LiveDayManager.shared.lastEndOdometer)
     @State private var error: String?
+    /// Start was refused because a day already runs on another phone (`day_on_other_phone`).
+    @State private var dayOnOtherPhone = false
     @State private var isWorking = false
     @FocusState private var odometerFocused: Bool
 
@@ -225,6 +349,24 @@ struct StartDaySheet: View {
                 if let error {
                     Label(error, systemImage: "exclamationmark.triangle.fill")
                         .foregroundStyle(.red)
+                }
+
+                if dayOnOtherPhone {
+                    // A day already runs on another phone: take it over instead of starting a new one.
+                    Section {
+                        Button(action: moveHere) {
+                            if isWorking {
+                                ProgressView()
+                            } else {
+                                Label("Move the day here", systemImage: "iphone.and.arrow.forward")
+                            }
+                        }
+                        .buttonStyle(LimeButtonStyle())
+                        .disabled(isWorking)
+                        .listRowInsets(EdgeInsets())
+                        .listRowBackground(Color.clear)
+                        .accessibilityIdentifier("startSheetMoveDayHereButton")
+                    }
                 }
 
                 Section {
@@ -261,6 +403,7 @@ struct StartDaySheet: View {
 
     private func start() {
         error = nil
+        dayOnOtherPhone = false
         guard let reading = Fmt.number(from: odometer), reading >= 0 else {
             error = "Enter the odometer like 365010."
             return
@@ -268,6 +411,21 @@ struct StartDaySheet: View {
         isWorking = true
         Task {
             let refused = await manager.startDay(selection, odometer: reading)
+            isWorking = false
+            if let refused {
+                error = refused.message
+                dayOnOtherPhone = refused.onOtherPhone
+            } else {
+                dismiss()
+            }
+        }
+    }
+
+    private func moveHere() {
+        error = nil
+        isWorking = true
+        Task {
+            let refused = await manager.moveDayHere()
             isWorking = false
             if let refused {
                 error = refused
@@ -376,16 +534,29 @@ struct EndDaySheet: View {
     let onEnded: (String) -> Void
 
     @Environment(\.dismiss) private var dismiss
-    @State private var odometer: String
+    /// Always starts empty, so the starting reading can't be saved by mistake.
+    @State private var odometer = ""
     @State private var error: String?
     @State private var isWorking = false
+    /// A reading that looks wrong, waiting for the driver to fix it or save it anyway.
+    @State private var check: ReadingCheck?
     @FocusState private var odometerFocused: Bool
 
     private var manager: LiveDayManager { .shared }
 
+    /// More than this many miles in one day is almost certainly a typo.
+    private static let mostMilesInADay: Double = 600
+
+    private struct ReadingCheck {
+        let title: String
+        let message: String
+        /// False when saving can't work (lower than the start): only "Fix it" is offered.
+        let canSaveAnyway: Bool
+        let reading: Double
+    }
+
     init(onEnded: @escaping (String) -> Void) {
         self.onEnded = onEnded
-        _odometer = State(initialValue: Fmt.editable(LiveDayManager.shared.openSegment?.startOdometer))
     }
 
     var body: some View {
@@ -398,7 +569,8 @@ struct EndDaySheet: View {
                     Text("Ending odometer")
                 } footer: {
                     if let segment = manager.openSegment {
-                        Text("\(segment.shortName) started at \(Fmt.editable(segment.startOdometer)).")
+                        Text("Started at \(Fmt.editable(segment.startOdometer))")
+                            .accessibilityIdentifier("endDayStartedAt")
                     }
                 }
 
@@ -432,6 +604,17 @@ struct EndDaySheet: View {
                 }
             }
             .onAppear { odometerFocused = true }
+            .alert(check?.title ?? "", isPresented: Binding(
+                get: { check != nil },
+                set: { if !$0 { check = nil } }
+            ), presenting: check) { check in
+                Button("Fix it", role: .cancel) { odometerFocused = true }
+                if check.canSaveAnyway {
+                    Button("Save anyway") { save(check.reading) }
+                }
+            } message: { check in
+                Text(check.message)
+            }
         }
         .presentationDetents([.medium, .large])
     }
@@ -442,6 +625,29 @@ struct EndDaySheet: View {
             error = "Enter the odometer like 365161.5."
             return
         }
+        // Warn before saving a reading that looks like a typo.
+        if let start = manager.openSegment?.startOdometer {
+            if reading < start {
+                check = ReadingCheck(
+                    title: "Lower than the start",
+                    message: "\(Fmt.editable(reading)) is lower than the starting odometer, \(Fmt.editable(start)). Check the number and try again.",
+                    canSaveAnyway: false, reading: reading)
+                return
+            }
+            let miles = reading - start
+            if miles > Self.mostMilesInADay {
+                check = ReadingCheck(
+                    title: "\(Fmt.editable(miles)) miles today?",
+                    message: "\(Fmt.editable(reading)) is \(Fmt.editable(miles)) miles more than the starting odometer, \(Fmt.editable(start)). Check the number before saving.",
+                    canSaveAnyway: true, reading: reading)
+                return
+            }
+        }
+        save(reading)
+    }
+
+    private func save(_ reading: Double) {
+        error = nil
         isWorking = true
         Task {
             let result = await manager.endDay(odometer: reading)

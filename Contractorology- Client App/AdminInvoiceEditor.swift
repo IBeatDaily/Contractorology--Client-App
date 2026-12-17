@@ -113,10 +113,17 @@ struct InvoiceEditorForm: View {
 
     // MARK: Miles from the mileage log
 
-    /// The client whose trips fill in the miles: only weekly invoices for day rate clients.
-    private var dayMilesClientID: String? {
-        guard draft.isWeekly, !draft.usesFixedLines, let client = currentClient, client.isDayRate else { return nil }
-        return client.id
+    /// Whose trips fill in the miles (weekly invoices only): the invoice's client when it has one (day rate
+    /// clients only), otherwise trips whose customer name is the Bill To name.
+    private var dayMilesMatch: DayMilesMatch? {
+        guard draft.isWeekly, !draft.usesFixedLines else { return nil }
+        if draft.companyId != nil {
+            guard let client = currentClient, client.isDayRate else { return nil }
+            return .company(client.id)
+        }
+        let typed = draft.billToName.trimmingCharacters(in: .whitespacesAndNewlines)
+        // With no name the invoice is billed to the default client, so match that name.
+        return .billToName(typed.isEmpty ? InvoiceDefaults.clientName : typed)
     }
 
     /// First and last service day, `YYYY-MM-DD`, for GET /mileage.
@@ -129,17 +136,17 @@ struct InvoiceEditorForm: View {
     /// Reruns the mileage load when the client, any service day's date or the status change.
     private var mileageTaskID: String {
         let days = draft.sortedDays.filter { $0.kind == .service }.map { PortalDay.string($0.date) }
-        return ([dayMilesClientID ?? "", draft.status.rawValue] + days).joined(separator: "|")
+        return ([dayMilesMatch?.key ?? "", draft.status.rawValue] + days).joined(separator: "|")
     }
 
     private var loggedMiles: [String: LoggedDayMiles] {
-        guard let clientID = dayMilesClientID, let mileage else { return [:] }
-        return mileage.loggedMilesByDay(companyID: clientID)
+        guard let match = dayMilesMatch, let mileage else { return [:] }
+        return mileage.loggedMilesByDay(match)
     }
 
     private var odometerTrips: [String: [MileageTrip]] {
-        guard let clientID = dayMilesClientID, let mileage else { return [:] }
-        return mileage.odometerTripsByDay(companyID: clientID)
+        guard let match = dayMilesMatch, let mileage else { return [:] }
+        return mileage.odometerTripsByDay(match)
     }
 
     private var hasToday: Bool {
@@ -189,7 +196,14 @@ struct InvoiceEditorForm: View {
             .brandListBackground()
             .scrollDismissesKeyboard(.interactively)
             .refreshable { await loadMileage() }
-            .task(id: mileageTaskID) { await loadMileage() }
+            .task(id: mileageTaskID) {
+                // Typing the Bill To name changes which trips match: wait for a pause before reloading.
+                if mileage != nil, case .billToName = dayMilesMatch {
+                    try? await Task.sleep(for: .milliseconds(600))
+                    guard !Task.isCancelled else { return }
+                }
+                await loadMileage()
+            }
 
             summaryBar
         }
@@ -452,7 +466,7 @@ struct InvoiceEditorForm: View {
         } header: {
             Text("Service days (\(draft.days.count))")
         } footer: {
-            if dayMilesClientID != nil && !locked && !draft.days.isEmpty {
+            if dayMilesMatch != nil && !locked && !draft.days.isEmpty {
                 VStack(alignment: .leading, spacing: 4) {
                     Text("Miles fill in from confirmed trips in the mileage log. Miles you type are kept.")
                     mileageStatusLine
@@ -642,7 +656,7 @@ struct InvoiceEditorForm: View {
     /// Loads the mileage for the service days and fills in miles on a draft. Nothing is changed unless the
     /// portal answered, so offline the last numbers stay as they are.
     private func loadMileage() async {
-        guard let clientID = dayMilesClientID, let range = mileageRange else { return }
+        guard let match = dayMilesMatch, let range = mileageRange else { return }
         let cacheName = "mileage-\(range.from)_\(range.to)"
         if let cached = OfflineCache.finance(MileageCacheEntry.self, name: cacheName) {
             mileage = cached.summary
@@ -659,8 +673,8 @@ struct InvoiceEditorForm: View {
             mileageFetchedAt = entry.fetchedAt
             mileageStatus = .loaded
             // Re-checked after the wait: never change miles on a sent or paid invoice.
-            guard draft.status == .draft, dayMilesClientID == clientID else { return }
-            let byDay = fresh.loggedMilesByDay(companyID: clientID)
+            guard draft.status == .draft, dayMilesMatch == match else { return }
+            let byDay = fresh.loggedMilesByDay(match)
             for index in draft.days.indices {
                 let key = PortalDay.string(draft.days[index].date)
                 guard key >= range.from, key <= range.to else { continue }

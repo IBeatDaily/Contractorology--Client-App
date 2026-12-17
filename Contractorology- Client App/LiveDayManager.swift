@@ -34,12 +34,17 @@ final class LiveDayManager {
         let startOdometer: Double
         var endedAt: Date?
         var endOdometer: Double?
-        /// GPS distance counted on the phone.
+        /// GPS distance counted on this phone.
         var meters: Double = 0
         var lastPoint: RoutePoint?
+        /// GPS miles other phones counted for this trip (`gps_carry` from the Switch or End reply).
+        var gpsCarry: Double?
 
         var isOpen: Bool { endedAt == nil }
-        var gpsMiles: Double { LiveDayManager.roundTenth(meters / LiveDayManager.metersPerMile) }
+        /// This phone's own GPS miles (sent as `day_gps_miles` while it holds the day).
+        var ownGPSMiles: Double { LiveDayManager.roundTenth(meters / LiveDayManager.metersPerMile) }
+        /// The GPS miles for Confirm miles: this phone's count plus what other phones counted.
+        var gpsMiles: Double { LiveDayManager.roundTenth(meters / LiveDayManager.metersPerMile + (gpsCarry ?? 0)) }
         /// Ending minus starting odometer reading.
         var odometerMiles: Double? { endOdometer.map { LiveDayManager.roundTenth($0 - startOdometer) } }
 
@@ -76,6 +81,12 @@ final class LiveDayManager {
         var segments: [Segment] = []
         /// Server trip id for each segment, from the start, switch and end responses.
         var tripIDs: [String: String] = [:]
+        /// One phone at a time: false while the day runs on another phone (`this_device_holds`).
+        /// Nil (and anything saved before this existed) means this phone holds it.
+        var holdsDay: Bool?
+        /// The phone running the day and since when, shown while `holdsDay` is false.
+        var holderName: String?
+        var holderSince: Date?
     }
 
     // MARK: - State
@@ -86,8 +97,25 @@ final class LiveDayManager {
     /// Set by the End day button on the 6:30 PM reminder; the home screen opens End day.
     var wantsEndDay = false
 
+    /// The server's day from the last `GET /admin/live-day`. The Mac shows the day from this alone.
+    private(set) var serverDay: LiveDayState?
+
     var isDayRunning: Bool { state.dayRunning }
-    var isSharingLocation: Bool { state.dayRunning && !state.sharingStopped }
+    /// True while this phone runs the day: only then it shares its location and counts GPS miles.
+    var holdsDay: Bool { state.holdsDay != false }
+    /// The day runs on another phone: no GPS, location sharing or mile count here.
+    /// Also true after a `not_holder` refusal while this phone was still catching up with that day.
+    var isDayOnOtherPhone: Bool { (state.dayRunning && !holdsDay) || refusedBeforeAdopting }
+    var holderName: String? { state.holderName }
+    var holderSince: Date? { state.holderSince }
+    var isSharingLocation: Bool { state.dayRunning && !state.sharingStopped && holdsDay }
+
+    /// This phone's running GPS miles for the open trip, sent with every `POST /location` while it holds
+    /// the day (nil otherwise).
+    var dayGPSMilesForServer: Double? {
+        guard state.dayRunning, holdsDay, let open = openSegment else { return nil }
+        return open.ownGPSMiles
+    }
     var openSegment: Segment? { state.dayRunning ? state.segments.last(where: \.isOpen) : nil }
     /// Ended segments whose miles haven't been confirmed, oldest first.
     var unconfirmedSegments: [Segment] { state.segments.filter { !$0.isOpen } }
@@ -109,11 +137,14 @@ final class LiveDayManager {
     // MARK: - Rules
 
     nonisolated static let metersPerMile = 1609.344
-    private let worstAccuracy: CLLocationAccuracy = 50
+    /// Only fixes this accurate (meters) or better are counted.
+    private let worstAccuracy: CLLocationAccuracy = 25
     /// 90 mph in meters per second. Faster than this between two points is a GPS jump, not driving.
     private let fastestSpeed: CLLocationSpeed = 90 * 1609.344 / 3600
-    /// Less than this between points is GPS drift while parked.
-    private let minimumStep: CLLocationDistance = 25
+    /// Slower than this (m/s, about 3 mph) is parked or creeping: GPS drift, not driving.
+    private let slowestCountedSpeed: CLLocationSpeed = 1.5
+    /// Less than this from the last counted point is GPS drift.
+    private let minimumStep: CLLocationDistance = 20
     private let saveInterval: TimeInterval = 60
     private let pointsMaxAge: TimeInterval = 7 * 86_400
     private let reminderLead: TimeInterval = 30 * 60
@@ -128,6 +159,8 @@ final class LiveDayManager {
     private var trackingActive = false
     /// True once this launch has pruned and recounted the saved route points.
     private var didPrepareFiles = false
+    /// `POST /location` said the day runs on another phone before this phone had picked that day up.
+    private var refusedBeforeAdopting = false
 
     private enum Keys {
         /// Same key the earlier Start day used, so the prefill carries over.
@@ -191,19 +224,26 @@ final class LiveDayManager {
     /// `GET /admin/live-day`: refreshes the "Who is today for?" list, and catches up with the server's day
     /// when nothing is waiting in the outbox (for example a day started on another phone).
     func refresh() async {
-        #if targetEnvironment(macCatalyst)
-        return
-        #else
         guard api.token != nil else { return }
         let countBefore = changeCount
         guard let response: LiveDayResponse = try? await api.send(.get, "/admin/live-day") else { return }
+        serverDay = response.liveDay
+        #if targetEnvironment(macCatalyst)
+        // The Mac never holds the day (no GPS): it only shows it, from `serverDay`.
+        return
+        #else
         var list = response.options
         if list.first?.id != nil { list.insert(.justMe, at: 0) }
         options = list
         Self.write(list, to: Self.optionsFile)
 
+        guard countBefore == changeCount else { return }
+        if !response.liveDay.active { refusedBeforeAdopting = false }
+        // Which phone runs the day doesn't depend on anything waiting in the outbox.
+        if state.dayRunning, response.liveDay.active { applyHolder(response.liveDay) }
+
         let waiting = Outbox.shared.items.contains { $0.action.isLiveDay }
-        guard !waiting, countBefore == changeCount else { return }
+        guard !waiting else { return }
         guard response.liveDay.active else {
             // The server has no day running (for example it was ended in the portal) while this phone
             // still thinks one is: stop GPS and sharing here and clear the local day.
@@ -232,6 +272,7 @@ final class LiveDayManager {
         state.dayRunning = false
         state.sharingStopped = false
         state.shareUntil = nil
+        clearHolder()
         state.segments.removeAll { $0.isOpen }
         for id in openIDs {
             state.tripIDs[id] = nil
@@ -245,8 +286,15 @@ final class LiveDayManager {
 
     // MARK: - Start, Switch, End
 
-    /// Start day. Returns the server's message if it refused (shown in the sheet).
-    func startDay(_ option: LiveDayOption, odometer: Double) async -> String? {
+    /// Why Start day was refused (shown in the sheet). `onOtherPhone` is the server's
+    /// `day_on_other_phone`: the sheet then offers Move the day here.
+    struct StartRefusal {
+        let message: String
+        let onOtherPhone: Bool
+    }
+
+    /// Start day. Returns the server's refusal, if any.
+    func startDay(_ option: LiveDayOption, odometer: Double) async -> StartRefusal? {
         let at = Date.now
         let segment = Segment(id: Self.newID(), companyID: option.id, companyName: option.name,
                               startedAt: at, startOdometer: odometer)
@@ -255,15 +303,107 @@ final class LiveDayManager {
             state.dayRunning = true
             state.sharingStopped = false
             state.shareUntil = Self.defaultShareUntil(start: at)
+            // The phone that taps Start day holds the day.
+            clearHolder()
+            refusedBeforeAdopting = false
             state.segments.append(segment)
         }
-        if error == nil {
+        guard let error else {
             scheduleReminder()
-        } else {
-            // Most likely "A day is already running": pick it up so it can be switched or ended.
-            await refresh()
+            return nil
         }
-        return error
+        // Most likely "A day is already running": pick it up so it can be switched, ended or moved here.
+        await refresh()
+        if case .dayOnOtherPhone(let message) = error {
+            return StartRefusal(message: message, onOtherPhone: true)
+        }
+        return StartRefusal(message: error.localizedDescription, onOtherPhone: false)
+    }
+
+    /// Move the day here (`POST /admin/live-day/take-over`): this phone holds the day from now on and starts
+    /// GPS, sharing and its own mile count. The other phone is refused on its next location. Needs a
+    /// connection; returns the message to show if it didn't work.
+    func moveDayHere() async -> String? {
+        #if targetEnvironment(macCatalyst)
+        return "The Mac can't run the work day. Use your iPhone."
+        #else
+        do {
+            let response: LiveDayActionResponse = try await api.send(.post, "/admin/live-day/take-over")
+            changeCount += 1
+            refusedBeforeAdopting = false
+            serverDay = response.liveDay
+            let day = response.liveDay
+            guard day.active else {
+                if state.dayRunning { clearDayEndedElsewhere() }
+                return "No day is running."
+            }
+            if state.dayRunning {
+                applyHolder(day)
+            } else {
+                await adopt(day)
+            }
+            return nil
+        } catch {
+            return userMessage(for: error)
+        }
+        #endif
+    }
+
+    /// `POST /location` answered `409` with `not_holder`: the day runs on another phone. GPS, sharing and the
+    /// mile count stop right away (`LocationSharing` has already stopped itself), and the day stays shown.
+    func refusedLocation(liveDay: LiveDayState?) {
+        guard state.dayRunning else {
+            // This phone hadn't picked the day up yet: keep sharing off and catch up with the server.
+            refusedBeforeAdopting = true
+            stopTracking()
+            if let liveDay, liveDay.active {
+                Task { await adopt(liveDay) }
+            } else {
+                Task { await refresh() }
+            }
+            return
+        }
+        changeCount += 1
+        if let liveDay, liveDay.active, liveDay.thisDeviceHolds == false {
+            applyHolder(liveDay)
+        } else {
+            setHolding(false, name: liveDay?.holderName ?? state.holderName,
+                       since: liveDay?.holderSince ?? state.holderSince)
+        }
+    }
+
+    // MARK: - Which phone holds the day
+
+    /// Takes the holder from a server LiveDay that's running.
+    private func applyHolder(_ day: LiveDayState) {
+        guard state.dayRunning, day.active else { return }
+        setHolding(day.thisDeviceHolds ?? true, name: day.holderName, since: day.holderSince)
+    }
+
+    private func setHolding(_ holds: Bool, name: String?, since: Date?) {
+        let changed = holds != holdsDay
+        state.holdsDay = holds ? nil : false
+        state.holderName = name
+        state.holderSince = since
+        if changed, let index = state.segments.lastIndex(where: \.isOpen) {
+            // This phone's count starts over: the server added the miles counted so far (by whichever phone
+            // held the day) to gps_carry, so keeping them here would count them twice.
+            let id = state.segments[index].id
+            state.segments[index].meters = 0
+            state.segments[index].lastPoint = nil
+            try? FileManager.default.removeItem(at: Self.pointsFile(id))
+        }
+        save()
+        guard changed else { return }
+        applyTracking()
+        if holds { scheduleReminder() } else { cancelReminder() }
+    }
+
+    /// A new day, or no day: nobody else holds it.
+    private func clearHolder() {
+        state.holdsDay = nil
+        state.holderName = nil
+        state.holderSince = nil
     }
 
     /// Switch. Returns the ended segment's id (for Confirm miles), or the server's refusal.
@@ -282,7 +422,7 @@ final class LiveDayManager {
             seeded.lastPoint = segment(id: open.id)?.lastPoint
             state.segments.append(seeded)
         }
-        if let error { return .failure(MessageError(error)) }
+        if let error { return .failure(MessageError(error.localizedDescription)) }
         return .success(open.id)
     }
 
@@ -297,8 +437,9 @@ final class LiveDayManager {
             state.dayRunning = false
             state.sharingStopped = false
             state.shareUntil = nil
+            clearHolder()
         }
-        if let error { return .failure(MessageError(error)) }
+        if let error { return .failure(MessageError(error.localizedDescription)) }
         lastEndOdometer = odometer
         cancelReminder()
         return .success(open.id)
@@ -344,23 +485,37 @@ final class LiveDayManager {
             scheduleCutoff()
         }
         save()
+        if openSegment?.id == segmentID { applyHolder(response.liveDay) }
     }
 
     func serverSwitched(endedSegmentID: String, newSegmentID: String, response: LiveDayActionResponse) {
         changeCount += 1
         if let ended = response.endedTrip { state.tripIDs[endedSegmentID] = ended.id }
         if let tripID = response.liveDay.tripId { state.tripIDs[newSegmentID] = tripID }
+        // A retry answers `ended_trip: null` and `gps_carry: 0`; keep the carry from the first answer then.
+        if response.endedTrip != nil { setCarry(response.gpsCarry, segmentID: endedSegmentID) }
         save()
+        if openSegment?.id == newSegmentID { applyHolder(response.liveDay) }
     }
 
     func serverEnded(endedSegmentID: String, response: LiveDayActionResponse) {
         changeCount += 1
         if let ended = response.endedTrip { state.tripIDs[endedSegmentID] = ended.id }
+        if response.endedTrip != nil { setCarry(response.gpsCarry, segmentID: endedSegmentID) }
         save()
+    }
+
+    /// GPS miles other phones counted for a segment that just ended, added to this phone's count in
+    /// Confirm miles.
+    private func setCarry(_ carry: Double?, segmentID: String) {
+        guard let carry, carry > 0,
+              let index = state.segments.firstIndex(where: { $0.id == segmentID }) else { return }
+        state.segments[index].gpsCarry = carry
     }
 
     func serverExtended(response: LiveDayActionResponse) {
         changeCount += 1
+        if response.liveDay.active { applyHolder(response.liveDay) }
         guard state.dayRunning, let until = response.liveDay.shareUntil else { return }
         let changed = until != state.shareUntil
         state.shareUntil = until
@@ -380,7 +535,7 @@ final class LiveDayManager {
     /// Applies the change on the phone right away, queues it, and waits briefly for the server.
     /// Queued (no signal) counts as done. If the server refuses it, the change is undone and removed
     /// from the outbox, and the message is returned so the driver can fix it.
-    private func run(_ action: OutboxAction, at: Date, change: () -> Void) async -> String? {
+    private func run(_ action: OutboxAction, at: Date, change: () -> Void) async -> APIError? {
         changeCount += 1
         let before = state
         change()
@@ -401,7 +556,7 @@ final class LiveDayManager {
         state = restored
         save()
         applyTracking()
-        return error.localizedDescription
+        return error
     }
 
     private func close(_ segmentID: String, at: Date, odometer: Double) {
@@ -435,8 +590,14 @@ final class LiveDayManager {
         LocationSharing.shared.setLiveDay(false)
     }
 
-    /// Adds the distance from the last good point to the open segment, skipping fixes worse than 50 m,
-    /// jumps faster than 90 mph, and parked drift. Every counted point is kept on the phone.
+    /// Adds the distance from the last counted point to the open segment, so the GPS miles stay close to the
+    /// odometer:
+    /// - only fixes accurate to 25 meters or better are used;
+    /// - nothing is added while the truck moves slower than 1.5 m/s, or less than 20 meters from the last
+    ///   counted point (GPS drift while parked or creeping);
+    /// - a jump that would mean more than 90 mph is a bad fix and is ignored.
+    /// A fix that isn't counted never becomes the new base: the distance is measured from the last counted
+    /// point, so slow real movement still adds up once it's far enough. Every counted point is kept on the phone.
     private func handle(_ location: CLLocation) {
         if checkCutoff() { return }
         guard isSharingLocation, let index = state.segments.lastIndex(where: \.isOpen) else { return }
@@ -447,9 +608,10 @@ final class LiveDayManager {
         if let last = segment.lastPoint {
             let distance = location.distance(from: last.location)
             let seconds = location.timestamp.timeIntervalSince(last.timestamp)
-            // Parked: keep measuring from the same point so slow real movement still adds up.
-            guard seconds > 0, distance >= minimumStep else { return }
-            // A jump faster than 90 mph is a bad fix. Keep the last point; the next good one counts.
+            guard seconds > 0 else { return }
+            // The phone's own speed reading; when it has none (-1), the average since the last counted point.
+            let speed = location.speed >= 0 ? location.speed : distance / seconds
+            guard speed >= slowestCountedSpeed, distance >= minimumStep else { return }
             guard distance / seconds <= fastestSpeed else { return }
             segment.meters += distance
         }
@@ -564,6 +726,11 @@ final class LiveDayManager {
         state.dayRunning = true
         state.sharingStopped = false
         state.shareUntil = day.shareUntil ?? Self.defaultShareUntil(start: startedAt)
+        // Usually started on another phone: then it only shows here until Move the day here.
+        state.holdsDay = day.thisDeviceHolds == false ? false : nil
+        state.holderName = day.holderName
+        state.holderSince = day.holderSince
+        refusedBeforeAdopting = false
         state.segments.append(Segment(
             id: segmentID, companyID: day.companyId,
             companyName: day.companyName ?? LiveDayOption.justMe.name,

@@ -703,25 +703,5 @@ struct InvoiceDetailView: View {
     }
 }
 
-// MARK: - PDF
-
-struct PDFKitView: UIViewRepresentable {
-    let url: URL
-
-    func makeUIView(context: Context) -> PDFView {
-        let view = PDFView()
-        view.autoScales = true
-        view.displayMode = .singlePageContinuous
-        view.displayDirection = .vertical
-        view.backgroundColor = .secondarySystemBackground
-        view.document = PDFDocument(url: url)
-        return view
-    }
-
-    func updateUIView(_ view: PDFView, context: Context) {
-        if view.document?.documentURL != url {
-            view.document = PDFDocument(url: url)
-        }
-    }
-}
+// `PDFKitView` lives in CustomerInvoicesView.swift (shared with the customer app).
 #endif

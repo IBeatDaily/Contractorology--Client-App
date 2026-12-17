@@ -49,10 +49,11 @@ extension View {
 struct CustomerTabView: View {
     let user: User
 
-    private enum Tab: Hashable { case deliveries, newDelivery, liveMap, team, account }
+    private enum Tab: Hashable { case deliveries, newDelivery, liveMap, invoices, account }
 
     @State private var tab: Tab = .deliveries
     @State private var deliveriesPath = NavigationPath()
+    @State private var accountPath = NavigationPath()
 
     init(user: User) {
         self.user = user
@@ -61,7 +62,9 @@ struct CustomerTabView: View {
         if DemoMode.isOn {
             switch DemoMode.screen {
             case "newDelivery", "newDeliveryEstimate": _tab = State(initialValue: .newDelivery)
-            case "team": _tab = State(initialValue: .team)
+            case "team":
+                _tab = State(initialValue: .account)
+                _accountPath = State(initialValue: NavigationPath([AccountRoute.team]))
             case "liveMap": _tab = State(initialValue: .liveMap)
             case "tracking": _deliveriesPath = State(initialValue: NavigationPath([DeliveryRoute(id: "d1")]))
             default: break
@@ -93,14 +96,16 @@ struct CustomerTabView: View {
             .tag(Tab.liveMap)
 
             if user.roleKind == .customerAdmin {
+                // Owners only: staff logins never see invoices.
                 NavigationStack {
-                    TeamView()
+                    CustomerInvoicesView()
                 }
-                .tabItem { Label("Team", systemImage: "person.3") }
-                .tag(Tab.team)
+                .tabItem { Label("Invoices", systemImage: "doc.text") }
+                .tag(Tab.invoices)
             }
 
-            NavigationStack {
+            // Owners open Team from a row in Account, so they have five tabs and no More tab.
+            NavigationStack(path: $accountPath) {
                 AccountView()
             }
             .tabItem { Label("Account", systemImage: "person.crop.circle") }

@@ -109,6 +109,13 @@ nonisolated struct LiveDayState: Codable, Sendable, Equatable {
     /// Sharing stops on its own at this time (7:00 PM Pacific, or later after Keep going).
     var shareUntil: Date? = nil
     var sharing: Bool? = nil
+    /// One phone at a time: the phone running the day ("iPhone 14, Admin app") and since when.
+    var holderName: String? = nil
+    var holderSince: Date? = nil
+    /// False on every phone except the one running the day. Missing counts as true.
+    var thisDeviceHolds: Bool? = nil
+    /// GPS miles other phones counted for the open trip.
+    var gpsCarry: Double? = nil
 }
 
 /// One choice in "Who is today for?". `id` is nil for Contractorology (just me).
@@ -126,10 +133,12 @@ nonisolated struct LiveDayResponse: Decodable, Sendable {
     let options: [LiveDayOption]
 }
 
-/// `POST /admin/live-day/start|switch|end|extend`. `ended_trip` comes back from switch and end.
+/// `POST /admin/live-day/start|switch|end|extend|take-over`. `ended_trip` and `gps_carry` come back from
+/// switch and end; `gps_carry` is the GPS miles other phones counted for the trip that just ended.
 nonisolated struct LiveDayActionResponse: Decodable, Sendable {
     let liveDay: LiveDayState
     var endedTrip: MileageTrip? = nil
+    var gpsCarry: Double? = nil
 }
 
 /// Start day. `clientID` names the first segment's trip, so a retry is safe.
@@ -206,6 +215,8 @@ nonisolated struct MileageTrip: Codable, Identifiable, Hashable, Sendable {
     let miles: Double?
     let purpose: String?
     let companyId: String?
+    /// The customer's name (from `company_id`), null for Contractorology. Only in `GET /mileage`.
+    var companyName: String? = nil
     let deliveryIds: [String]?
     let notes: String?
     /// `app_gps` or `manual`.

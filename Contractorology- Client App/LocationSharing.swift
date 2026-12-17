@@ -138,7 +138,8 @@ final class LocationSharing {
         // Location sharing is iPhone only.
         return
         #else
-        guard !isSharing else { return }
+        // One phone at a time: while the work day runs on another phone, this one sends nothing.
+        guard !isSharing, !LiveDayManager.shared.isDayOnOtherPhone else { return }
         isSharing = true
         generation += 1
         UserDefaults.standard.set(true, forKey: Keys.wasSharing)
@@ -242,7 +243,9 @@ final class LocationSharing {
         defer { if session == generation { isSending = false } }
 
         do {
-            let response: LocationResponse = try await api.send(.post, "/location", body: LocationReport(location))
+            // While this phone holds the work day, every location carries its running GPS mile count.
+            let report = LocationReport(location, dayGPSMiles: LiveDayManager.shared.dayGPSMilesForServer)
+            let response: LocationResponse = try await api.send(.post, "/location", body: report)
             guard session == generation else { return }
             lastSentLocation = location
             lastSentAt = .now
@@ -255,6 +258,12 @@ final class LocationSharing {
                 trackedIDs = []
                 applyWanted()
             }
+        } catch APIError.notHolder(_, let liveDay) {
+            guard session == generation else { return }
+            // The work day runs on another phone: stop sharing (deliveries too) right away and don't retry.
+            // The work day stops its GPS and mile count and keeps showing the day.
+            stop()
+            LiveDayManager.shared.refusedLocation(liveDay: liveDay)
         } catch let error as APIError {
             guard session == generation else { return }
             if error.isOffline || (error.status ?? 0) >= 500 {
@@ -296,14 +305,17 @@ private nonisolated struct LocationReport: Encodable, Sendable {
     let speed: Double?
     let accuracy: Double?
     let recordedAt: Date
+    /// This phone's running GPS miles for the open work day trip (only while it holds the day).
+    let dayGpsMiles: Double?
 
-    init(_ location: CLLocation) {
+    init(_ location: CLLocation, dayGPSMiles: Double?) {
         lat = location.coordinate.latitude
         lng = location.coordinate.longitude
         heading = location.course >= 0 ? location.course : nil
         speed = location.speed >= 0 ? location.speed : nil
         accuracy = location.horizontalAccuracy >= 0 ? location.horizontalAccuracy : nil
         recordedAt = location.timestamp
+        dayGpsMiles = dayGPSMiles
     }
 }
 

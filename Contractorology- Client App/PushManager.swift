@@ -11,8 +11,9 @@ import UserNotifications
 final class PushManager {
     static let shared = PushManager()
 
-    /// The bundle id the server needs to pick the right APNs topic.
-    static let bundleID = "com.brandonkoch.Contractorology"
+    /// The running app's real bundle id (`com.brandonkoch.Contractorology.admin` in the admin build), which
+    /// the server uses as the APNs topic. The fallback is only for the impossible case of no bundle id.
+    static let bundleID = Bundle.main.bundleIdentifier ?? "com.brandonkoch.Contractorology.admin"
     /// UserDefaults key for the APNs token (hex) last registered with the server, needed to unregister on logout.
     static let deviceTokenKey = "apnsDeviceToken"
 

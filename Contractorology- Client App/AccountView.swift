@@ -1,5 +1,11 @@
 import SwiftUI
 
+/// Screens pushed from the Account tab.
+enum AccountRoute: Hashable {
+    /// The owner's Team screen (company details, people, invites).
+    case team
+}
+
 /// Account screen for everyone: profile, password, privacy policy, log out, delete account.
 struct AccountView: View {
     @Environment(AppSession.self) private var session
@@ -47,6 +53,19 @@ struct AccountView: View {
                 .padding(.vertical, 4)
             }
             .brandRow()
+
+            if user?.roleKind == .customerAdmin {
+                // Owners only: Team lives here so owners have five tabs (Invoices has its own).
+                Section {
+                    NavigationLink(value: AccountRoute.team) {
+                        Label("Team", systemImage: "person.3")
+                    }
+                    .accessibilityIdentifier("accountTeamRow")
+                } footer: {
+                    Text("Your company details, people and invites.")
+                }
+                .brandRow()
+            }
 
             Section("Profile") {
                 TextField("Name", text: $name)
@@ -149,6 +168,11 @@ struct AccountView: View {
         .brandListBackground()
         .navigationTitle("Account")
         .brandNavigationBar()
+        .navigationDestination(for: AccountRoute.self) { route in
+            switch route {
+            case .team: TeamView()
+            }
+        }
         .onAppear {
             // Only the first time: switching tabs and back must not wipe an unsaved edit.
             guard !filled else { return }

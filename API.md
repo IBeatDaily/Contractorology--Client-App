@@ -316,6 +316,16 @@ Keep sending POST `/location` as usual. Its response now has `"live_day": true|f
 
 Moving or stopped: a location with `speed` over 2 m/s, or more than 75 meters from where the truck was last still, counts as moving. After 3 minutes without moving the status is `stopped`, so red lights and traffic still show as on the road.
 
+### One phone at a time (iPhone, Android, Mac)
+The phone that taps Start day holds the day. LiveDay also has `holder_name` ("iPhone 14, Admin app"), `holder_since`, `this_device_holds` (false on every other phone) and `gps_carry`.
+
+- On a phone where `this_device_holds` is false: show "Day running on {holder_name} since {time}", don't start GPS, location sharing or the GPS mile count, and offer **Move the day here** (POST `/admin/live-day/take-over` → `{ live_day }`). After that this phone holds the day and starts tracking; the other phone is refused on its next location.
+- The holding phone sends its running GPS mile count for the open trip as `day_gps_miles` with every POST `/location`.
+- A phone that doesn't hold the day gets `409` from POST `/location` with `{ not_holder: true, error, live_day }`: stop GPS, location sharing and the mile count right away, keep showing the day, and don't retry.
+- Starting a day while one runs on another phone is `409` with `day_on_other_phone: true`: show the message and the Move the day here button.
+- Any phone can Switch or End. Their responses have `gps_carry`: GPS miles other phones counted for the trip that just ended. Add it to this phone's own GPS count in the Confirm miles sheet.
+- The Mac never holds a day (it has no GPS), so it only shows it.
+
 ### Confirming a trip's miles
 PATCH `/mileage/{id}` with `{ "miles": 139, "gps_miles": 139.2, "confirmed": true }`. With `confirmed: true`, the `miles` you send are kept even when both odometer readings are on the trip, so Brandon can pick the GPS number. Trips have `confirmed_at` (null until confirmed). Trips added by hand or with POST `/mileage` are confirmed right away.
 
@@ -370,16 +380,26 @@ Existing client (the **Invite to the portal** button on a client): send `{ "comp
 ## Push notifications
 
 ### POST /devices
-Register the APNs device token after the user allows notifications and after every launch (tokens can change).
+Any logged in user (admin or customer). Register the push token after the user allows notifications and after every launch (tokens can change).
 ```json
 { "token": "hex string from didRegisterForRemoteNotificationsWithDeviceToken", "environment": "sandbox" }
 ```
+Android apps send their Firebase (FCM) registration token instead, with `"platform": "android"` (no `environment` or `bundle_id` needed):
+```json
+{ "token": "FCM registration token", "platform": "android" }
+```
+Android pushes need the `FCM_SERVICE_ACCOUNT` secret on the portal. Android notifications carry the same fields as `data` (all strings): `delivery_id` (empty when none), `thread`, and `type` when there is one.
 Use `sandbox` for builds run from Xcode (Debug), `production` for TestFlight and App Store builds.
 
-Also send `"bundle_id"` with the app's bundle ID (for example `"com.brandonkoch.Contractorology"`), so pushes are addressed to the right app. It must be one of the apps listed in `APNS_BUNDLE_IDS`, or the server answers `400`. Older apps that leave it out are treated as `APNS_BUNDLE_ID` (the driver app). Pick the environment from the build's provisioning (an app installed from Xcode is `sandbox` even in Release), not from `#if DEBUG`.
+Also send `"bundle_id"` with the app's bundle ID (for example `"com.brandonkoch.Contractorology"`), so pushes are addressed to the right app. It must be one of the apps listed in `APNS_BUNDLE_IDS`, or the server answers `400`. Apps that leave it out are treated as `APNS_BUNDLE_ID` (the customer app). The old driver and invoice apps are retired and no longer accepted. Pick the environment from the build's provisioning (an app installed from Xcode is `sandbox` even in Release), not from `#if DEBUG`.
 
 ### DELETE /devices/{token}
 Call on logout.
+
+### Customer pickup and delivery alerts
+When Brandon marks a delivery Picked up or Delivered, everyone on that customer's team with the app gets a push (payload `type: "delivery_status"`, `status`, `delivery_id`; tapping should open that delivery). The person who booked it also gets an email with the tracking or proof of delivery link; website bookings email the address they booked with. Day rate customers (Winsupply) get pushes only, no emails.
+
+Each login has a switch: `delivery_alerts` (true or false) in the user object from `/auth/me` and login, changed with `PATCH /me` `{ "delivery_alerts": false }`. Off means no pushes and no emails for that person.
 
 ### POST /admin/test-notification
 Sends a test push and email. The response shows Apple's reply for each registered device.
@@ -694,3 +714,18 @@ Settings that used to be stored on each device in the invoice app.
 ### PATCH /admin/app-settings
 Send any of `mileage_rates` (the whole list), `day_rate` (any of its fields), `setup_fee_adjustment`. Business details are changed with `PATCH /admin/invoice-settings` as before.
 
+
+## Customer invoices (customer owners only)
+
+A customer's owners (`customer_admin`) can see the invoices sent to their company. Staff logins (`customer`) get `403` and should not see an Invoices screen at all. Drafts and voided invoices are never shown.
+
+### GET /company/invoices[?status=open|paid]
+`{ invoices: [CustomerInvoice], open_balance, overdue_count }`, newest first.
+
+CustomerInvoice: `id, number, kind (weekly, delivery, manual), status (sent or paid), invoice_date, due_date, period_start, period_end, total, balance, paid_at, paid_date, paid_amount, overdue, delivery_id, pay_url (only when they can pay online and it's unpaid), pdf_url, lines`.
+
+### GET /company/invoices/{id}
+`{ invoice: CustomerInvoice }`. `404` for another company's invoice or a draft.
+
+### GET /company/invoices/{id}/pdf
+The invoice PDF, the same one Brandon sends (with proof of delivery photos for delivery invoices). Send the login token.

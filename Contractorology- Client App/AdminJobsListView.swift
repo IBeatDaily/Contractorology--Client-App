@@ -335,8 +335,10 @@ struct AdminJobsListView: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .onTapGesture { self.tapNotice = nil }
             }
-            #if !targetEnvironment(macCatalyst)
-            // The work day (GPS miles and location sharing) is iPhone only.
+            #if targetEnvironment(macCatalyst)
+            // The Mac never holds the work day (no GPS): it only shows the day running on the iPhone.
+            LiveDayMacInfo()
+            #else
             LiveDayBar { liveDaySheet = $0 }
             #endif
             JobFilterBar(selection: $model.filter, newCount: model.newCount)

@@ -674,6 +674,17 @@ private nonisolated struct DuplicateEnvelope: Codable, Sendable {
     let duplicate: FlexBool?
     let matches: [Company]?
 }
+
+/// The 409 bodies for one phone at a time: POST /location (`not_holder`) and Start day (`day_on_other_phone`).
+private nonisolated struct OnePhoneEnvelope: Codable, Sendable {
+    let notHolder: FlexBool?
+    let dayOnOtherPhone: FlexBool?
+}
+
+/// The server's day in a `not_holder` reply (read with dates, separately, so a bad date can't hide the flag).
+private nonisolated struct LiveDayEnvelope: Decodable, Sendable {
+    let liveDay: LiveDayState
+}
 #endif
 private nonisolated struct Empty: Codable, Sendable {}
 
@@ -689,6 +700,11 @@ enum APIError: LocalizedError {
     #if ADMIN
     /// 409 from POST /admin/companies: a client like this already exists. Nothing was saved.
     case duplicate(message: String, matches: [Company])
+    /// 409 from POST /location with `not_holder: true`: the work day runs on another phone, so this one
+    /// must stop GPS, sharing and the mile count. `liveDay` is the server's day, when it could be read.
+    case notHolder(message: String, liveDay: LiveDayState?)
+    /// 409 from POST /admin/live-day/start with `day_on_other_phone: true`.
+    case dayOnOtherPhone(String)
     #endif
     /// 401 from POST /auth/login with `needs_code: true`: send the login again with a login code.
     case needsCode(String)
@@ -702,7 +718,7 @@ enum APIError: LocalizedError {
         case .unauthorized, .needsCode: 401
         case .needsApproval: 403
         #if ADMIN
-        case .duplicate: 409
+        case .duplicate, .notHolder, .dayOnOtherPhone: 409
         #endif
         default: nil
         }
@@ -720,7 +736,7 @@ enum APIError: LocalizedError {
              .needsCode(let message), .needsApproval(let message):
             message
         #if ADMIN
-        case .duplicate(let message, _):
+        case .duplicate(let message, _), .notHolder(let message, _), .dayOnOtherPhone(let message):
             message
         #endif
         }
@@ -903,6 +919,15 @@ final class APIClient {
                let dup = try? decoder.decode(DuplicateEnvelope.self, from: data),
                dup.duplicate?.value == true {
                 throw APIError.duplicate(message: message, matches: dup.matches ?? [])
+            }
+            if http.statusCode == 409, let onePhone = try? decoder.decode(OnePhoneEnvelope.self, from: data) {
+                if onePhone.notHolder?.value == true {
+                    let day = try? Self.typedDecoder.decode(LiveDayEnvelope.self, from: data).liveDay
+                    throw APIError.notHolder(message: message, liveDay: day)
+                }
+                if onePhone.dayOnOtherPhone?.value == true {
+                    throw APIError.dayOnOtherPhone(message)
+                }
             }
             #endif
             throw APIError.server(status: http.statusCode, message: message)
