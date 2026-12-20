@@ -31,7 +31,7 @@ nonisolated struct OutboxPhotoAction: Codable, Sendable {
     let fileName: String
 }
 
-/// `POST /deliveries/{id}/signature`. The JPEG stays on disk until the server confirms it.
+/// `POST /deliveries/{id}/signature`. The PNG stays on disk until the server confirms it.
 nonisolated struct OutboxSignatureAction: Codable, Sendable {
     let signerName: String
     /// When they signed. Sent as `signed_at`, which is what makes a retry safe.
@@ -422,14 +422,14 @@ final class Outbox {
         return enqueue(.photo(action), deliveryID: deliveryID, deliveryNumber: deliveryNumber, createdAt: takenAt)
     }
 
-    /// Saves the signature JPEG to disk first, then queues it. Throws only if the file can't be written.
+    /// Saves the signature PNG to disk first, then queues it. Throws only if the file can't be written.
     @discardableResult
     func enqueueSignature(
-        jpeg: Data, signerName: String, signedAt: Date, lat: Double?, lng: Double?,
+        png: Data, signerName: String, signedAt: Date, lat: Double?, lng: Double?,
         deliveryID: String, deliveryNumber: Int?
     ) throws -> UUID {
-        let fileName = "signature-\(UUID().uuidString).jpg"
-        try writeFile(jpeg, named: fileName)
+        let fileName = "signature-\(UUID().uuidString).png"
+        try writeFile(png, named: fileName)
         let action = OutboxSignatureAction(
             signerName: signerName, signedAt: signedAt, lat: lat, lng: lng, fileName: fileName)
         return enqueue(.signature(action), deliveryID: deliveryID, deliveryNumber: deliveryNumber, createdAt: signedAt)
@@ -644,21 +644,42 @@ final class Outbox {
             return response.delivery
 
         case .photo(let photo):
-            let data = try Data(contentsOf: fileURL(photo.fileName))
+            let saved = try Data(contentsOf: fileURL(photo.fileName))
+            // The server checks the real file type: send JPEG or HEIC as is, anything else re-encoded as JPEG.
+            let data: Data
+            let type: UploadFileType
+            switch UploadFileType.detect(saved) {
+            case .jpeg?: (data, type) = (saved, .jpeg)
+            case .heic?: (data, type) = (saved, .heic)
+            default:
+                guard let jpeg = UploadFileType.jpegData(from: saved) else {
+                    throw APIError.server(status: 400, message: "This photo isn't a JPEG or HEIC image, so it can't be uploaded.")
+                }
+                (data, type) = (jpeg, .jpeg)
+            }
             var form = MultipartForm()
             form.addField("kind", photo.kind.rawValue)
             form.addField("taken_at", APIClient.isoString(from: photo.takenAt))
             form.addField("lat", photo.lat.map { String($0) })
             form.addField("lng", photo.lng.map { String($0) })
             form.addField("client_id", photo.clientID.uuidString.lowercased())
-            form.addFile("file", filename: "photo.jpg", mimeType: "image/jpeg", data: data)
+            form.addFile("file", filename: "photo.\(type.fileExtension)", mimeType: type.mimeType, data: data)
             let _: PhotoUploadResponse = try await api.upload("/deliveries/\(deliveryID)/photos", form: form)
             return nil
 
         case .signature(let signature):
-            let data = try Data(contentsOf: fileURL(signature.fileName))
+            let saved = try Data(contentsOf: fileURL(signature.fileName))
+            // Signatures always go as PNG (one saved as JPEG by an older version is converted here).
+            let data: Data
+            if UploadFileType.detect(saved) == .png {
+                data = saved
+            } else if let png = UploadFileType.pngData(from: saved) {
+                data = png
+            } else {
+                throw APIError.server(status: 400, message: "This signature isn't a readable image, so it can't be uploaded.")
+            }
             var form = MultipartForm()
-            form.addFile("file", filename: "signature.jpg", mimeType: "image/jpeg", data: data)
+            form.addFile("file", filename: "signature.png", mimeType: UploadFileType.png.mimeType, data: data)
             form.addField("signer_name", signature.signerName)
             form.addField("lat", signature.lat.map { String($0) })
             form.addField("lng", signature.lng.map { String($0) })
@@ -739,9 +760,13 @@ final class Outbox {
         case .expenseReceipt(let receipt):
             let id = try await ExpenseStore.shared.resolveID(receipt.target)
             let data = try Data(contentsOf: fileURL(receipt.fileName))
+            // The content type always matches the real file (JPEG, PNG, HEIC or PDF).
+            guard let type = UploadFileType.detect(data) else {
+                throw APIError.server(status: 400, message: "This receipt isn't a JPEG, PNG, HEIC or PDF file, so it can't be uploaded.")
+            }
             let (body, _) = try await api.data(
                 "PUT", "/expenses/\(id)/receipt", query: ["name": receipt.name],
-                rawBody: (data, receipt.contentType), timeout: 120
+                rawBody: (data, type.mimeType), timeout: 120
             )
             if let response = try? APIClient.typedDecoder.decode(ExpenseResponseBody.self, from: body) {
                 ExpenseStore.shared.serverSaved(response.expense)

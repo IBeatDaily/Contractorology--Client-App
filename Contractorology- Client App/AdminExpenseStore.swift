@@ -268,12 +268,19 @@ final class ExpenseStore {
     }
 
     private func receiptAction(_ data: Data, name: String, target: OutboxExpenseTarget) throws -> OutboxAction {
-        let isPDF = ReceiptOptimizer.isPDF(data: data)
-        let ext = isPDF ? "pdf" : "jpg"
-        let fileName = "receipt-\(UUID().uuidString).\(ext)"
+        // The server checks the real file type, so the content type and extension come from the bytes.
+        guard let type = UploadFileType.detect(data) else {
+            throw APIError.server(status: 400, message: "Receipts must be a JPEG, PNG, HEIC or PDF file.")
+        }
+        let fileName = "receipt-\(UUID().uuidString).\(type.fileExtension)"
         try Outbox.shared.writeFile(data, named: fileName)
+        // Keep the shown name's extension in line with the real type (for example a PNG named ".jpg").
+        let base = (name as NSString).deletingPathExtension
+        let ext = (name as NSString).pathExtension.lowercased()
+        let matches = ext == type.fileExtension || (type == .jpeg && ext == "jpeg")
+        let shownName = matches ? name : "\(base.isEmpty ? "Receipt" : base).\(type.fileExtension)"
         return .expenseReceipt(OutboxExpenseReceipt(
-            target: target, fileName: fileName, name: name, contentType: isPDF ? "application/pdf" : "image/jpeg"))
+            target: target, fileName: fileName, name: shownName, contentType: type.mimeType))
     }
 
     /// Deletes (hides) an expense. Returns what Undo needs.

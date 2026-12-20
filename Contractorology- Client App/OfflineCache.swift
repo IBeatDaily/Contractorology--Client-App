@@ -77,7 +77,9 @@ nonisolated enum OfflineCache {
     private static func write<Value: Encodable>(_ value: Value, to name: String) {
         do {
             try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-            try JSONEncoder().encode(value).write(to: folder.appending(path: name), options: .atomic)
+            try JSONEncoder().encode(value).write(
+                to: folder.appending(path: name),
+                options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
         } catch {
             #if DEBUG
             print("OfflineCache: couldn't save \(name): \(error)")

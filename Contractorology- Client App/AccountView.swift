@@ -128,6 +128,8 @@ struct AccountView: View {
             }
             #endif
 
+            LoginSessionsSection()
+
             Section("Help") {
                 Link(destination: Contact.callURL) {
                     Label("Call Brandon \(Contact.brandonPhoneDisplay)", systemImage: "phone")
@@ -305,6 +307,134 @@ struct AccountView: View {
         } catch let error as APIError where error.status == 404 || error.status == 405 {
             // The server doesn't support deleting accounts yet: ask by email instead.
             showDeleteByEmail = true
+        } catch {
+            errorMessage = userMessage(for: error)
+        }
+    }
+}
+
+// MARK: - Where you're logged in
+
+/// Every place this account is logged in (GET /me/sessions), with this device marked, and a button
+/// that logs out all the others (POST /me/logout-others).
+struct LoginSessionsSection: View {
+    @Environment(AppSession.self) private var session
+
+    @State private var sessions: [LoginSession]?
+    @State private var loadError: String?
+    @State private var errorMessage: String?
+    @State private var confirmLogoutOthers = false
+    @State private var loggingOut = false
+    @State private var resultMessage: String?
+
+    var body: some View {
+        Section {
+            if let sessions {
+                if sessions.isEmpty {
+                    Text("No logins found.")
+                        .foregroundStyle(Brand.secondaryText)
+                }
+                ForEach(Array(sessions.enumerated()), id: \.offset) { _, login in
+                    row(login)
+                }
+            } else if let loadError {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text(loadError)
+                        .foregroundStyle(Brand.secondaryText)
+                    Button("Try again") { Task { await load() } }
+                }
+            } else {
+                HStack(spacing: 8) {
+                    ProgressView()
+                    Text("Loading…")
+                        .foregroundStyle(Brand.secondaryText)
+                }
+            }
+        } header: {
+            Text("Where you're logged in")
+        }
+        .brandRow()
+        .task { await load() }
+
+        Section {
+            Button(role: .destructive) {
+                confirmLogoutOthers = true
+            } label: {
+                HStack {
+                    Text("Log out all other devices")
+                    if loggingOut { Spacer(); ProgressView() }
+                }
+            }
+            .disabled(loggingOut)
+        } footer: {
+            Text("Ends every other login on your account. You stay logged in here.")
+        }
+        .brandRow()
+        .confirmationDialog("Log out all other devices?", isPresented: $confirmLogoutOthers, titleVisibility: .visible) {
+            Button("Log out other devices", role: .destructive) {
+                Task { await logoutOthers() }
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("Every other phone, tablet and browser logged in to your account will need to log in again. This device stays logged in.")
+        }
+        .alert("Other devices", isPresented: Binding(get: { resultMessage != nil }, set: { if !$0 { resultMessage = nil } })) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text(resultMessage ?? "")
+        }
+        .errorAlert($errorMessage)
+    }
+
+    private func row(_ login: LoginSession) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 8) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(login.device?.nilIfBlank ?? "Unknown device")
+                    .font(.headline)
+                Text(Fmt.dateTime(login.lastUsedAt).map { "Last used \($0)" } ?? "Last used: not known")
+                    .font(.subheadline)
+                    .foregroundStyle(Brand.secondaryText)
+            }
+            Spacer(minLength: 8)
+            if login.isThisOne {
+                Text("This device")
+                    .font(.caption.weight(.semibold))
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 4)
+                    .foregroundStyle(Brand.navy)
+                    .background(Capsule().fill(Brand.lime))
+            }
+        }
+        .padding(.vertical, 2)
+        .accessibilityElement(children: .combine)
+    }
+
+    private func load() async {
+        do {
+            let list = try await session.api.loginSessions()
+            // This device first, then the most recently used.
+            sessions = list.sorted { a, b in
+                if a.isThisOne != b.isThisOne { return a.isThisOne }
+                return (a.lastUsedAt ?? "") > (b.lastUsedAt ?? "")
+            }
+            loadError = nil
+        } catch {
+            guard let message = userMessage(for: error) else { return }
+            if sessions == nil { loadError = message } else { errorMessage = message }
+        }
+    }
+
+    private func logoutOthers() async {
+        loggingOut = true
+        defer { loggingOut = false }
+        do {
+            let count = try await session.api.logoutOtherDevices()
+            resultMessage = switch count {
+            case 0: "No other devices were logged in."
+            case 1: "1 other device was logged out."
+            default: "\(count) other devices were logged out."
+            }
+            await load()
         } catch {
             errorMessage = userMessage(for: error)
         }

@@ -91,6 +91,10 @@ struct MoreView: View {
                 NavigationLink { BackupsView() } label: {
                     Label("Backups", systemImage: "externaldrive")
                 }
+                NavigationLink { SecurityLogView() } label: {
+                    Label("Security log", systemImage: "lock.shield")
+                }
+                .accessibilityIdentifier("securityLogLink")
                 NavigationLink { AccountView() } label: {
                     Label("Account", systemImage: "person.crop.circle")
                 }

@@ -167,13 +167,13 @@ struct SignatureCaptureView: View {
 
     private func save() {
         nameFocused = false
-        guard canSave, let jpeg = pad.renderJPEG() else { return }
+        guard canSave, let png = pad.renderPNG() else { return }
         isSaving = true
         let name = signerName.trimmed
         Task {
             defer { isSaving = false }
             do {
-                let result = try await SignatureUploader.submit(jpeg: jpeg, signerName: name, delivery: delivery)
+                let result = try await SignatureUploader.submit(png: png, signerName: name, delivery: delivery)
                 onSaved(result.delivery, result.uploaded)
             } catch {
                 if case .unauthorized? = error as? APIError { return }
@@ -188,7 +188,7 @@ enum SignatureUploader {
     /// Saves the signature on the phone and queues it with `signed_at` (the moment Save was tapped).
     /// With signal it uploads right away and returns the server's delivery; without, it returns the delivery
     /// as it will be once uploaded. Throws the server's error if it refuses the signature.
-    static func submit(jpeg: Data, signerName: String, delivery: Delivery) async throws -> (delivery: Delivery, uploaded: Bool) {
+    static func submit(png: Data, signerName: String, delivery: Delivery) async throws -> (delivery: Delivery, uploaded: Bool) {
         let signedAt = Date.now
         let location = await LocationProvider.shared.currentLocation()
         let outbox = Outbox.shared
@@ -196,7 +196,7 @@ enum SignatureUploader {
         let itemID: UUID
         do {
             itemID = try outbox.enqueueSignature(
-                jpeg: jpeg, signerName: signerName, signedAt: signedAt,
+                png: png, signerName: signerName, signedAt: signedAt,
                 lat: location?.coordinate.latitude, lng: location?.coordinate.longitude,
                 deliveryID: delivery.id, deliveryNumber: delivery.number
             )
@@ -234,9 +234,9 @@ final class SignaturePadController {
         isEmpty = drawing.strokes.isEmpty
     }
 
-    /// The signature as a JPEG (quality 0.9) on a white background, cropped to the ink with a margin.
-    /// JPEG goes into the invoice PDF as is, which keeps the server fast. Nil when empty.
-    func renderJPEG() -> Data? {
+    /// The signature as a PNG on a white background, cropped to the ink with a margin. The server only
+    /// takes signatures whose bytes really are PNG (or JPEG), and the app always sends PNG. Nil when empty.
+    func renderPNG() -> Data? {
         guard let drawing = canvas?.drawing, !drawing.strokes.isEmpty else { return nil }
         let rect = drawing.bounds.insetBy(dx: -24, dy: -24)
 
@@ -250,7 +250,7 @@ final class SignaturePadController {
         let format = UIGraphicsImageRendererFormat()
         format.scale = 2
         format.opaque = true
-        return UIGraphicsImageRenderer(size: rect.size, format: format).jpegData(withCompressionQuality: 0.9) { context in
+        return UIGraphicsImageRenderer(size: rect.size, format: format).pngData { context in
             UIColor.white.setFill()
             context.fill(CGRect(origin: .zero, size: rect.size))
             ink.draw(in: CGRect(origin: .zero, size: rect.size))

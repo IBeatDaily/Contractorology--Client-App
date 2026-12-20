@@ -36,6 +36,12 @@ final class AppLock {
         return enabled && APIClient.shared.token != nil && Self.isAvailable
     }
 
+    /// The app switcher cover applies whenever someone is logged in, whether or not Require Face ID is on.
+    /// Only the Face ID prompt depends on that setting.
+    private var hidesInAppSwitcher: Bool {
+        APIClient.shared.token != nil
+    }
+
     /// On the Mac the lock needs Touch ID or a Mac login password; without either it's off and its
     /// setting is hidden. Always true on iPhone (a phone with no passcode is handled in `unlock()`).
     static var isAvailable: Bool {
@@ -179,7 +185,7 @@ final class AppLock {
         // On the Mac the window stays visible behind other apps; it's only covered when locked.
         let covered = isActive && isLocked
         #else
-        let covered = isActive && (isLocked || !inFront)
+        let covered = (isActive && isLocked) || (hidesInAppSwitcher && !inFront)
         #endif
         let key = ObjectIdentifier(scene)
 

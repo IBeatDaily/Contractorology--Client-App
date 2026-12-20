@@ -31,11 +31,17 @@ final class AppSession {
     static let adminNotAllowedNotice = "This app is for Contractorology customers. Brandon uses the admin build."
     #endif
 
+    /// Shown on the login screen after a 401 on a saved login: it went unused too long (30 days for the
+    /// admin account, 90 for customers) or was ended from another device.
+    static let sessionEndedNotice = "You were logged out because this login wasn't used for a while, or it was ended from another device. Please log in again."
+
     init() {
         api.onUnauthorized = { [weak self] in
             guard let self else { return }
-            if case .loggedIn = self.phase {
-                self.signedOutNotice = "You've been signed out. Please log in again."
+            // Only sent when a saved token was used, so someone was logged in. That includes the launch
+            // check (GET /me while `.launching`), which is where an unused login usually ends.
+            if self.phase != .loggedOut {
+                self.signedOutNotice = Self.sessionEndedNotice
             }
             self.phase = .loggedOut
             self.clearLocalData()

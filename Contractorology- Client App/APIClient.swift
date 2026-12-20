@@ -1,5 +1,7 @@
 import Foundation
 import UIKit
+import ImageIO
+import UniformTypeIdentifiers
 
 // MARK: - Models
 //
@@ -406,6 +408,26 @@ nonisolated struct MessageResponse: Codable, Sendable {
     let message: String?
 }
 
+/// One place this account is logged in (GET /me/sessions).
+nonisolated struct LoginSession: Codable, Hashable, Sendable {
+    let createdAt: String?
+    let lastUsedAt: String?
+    let device: String?
+    let thisOne: FlexBool?
+
+    var isThisOne: Bool { thisOne?.value ?? false }
+}
+
+nonisolated struct LoginSessionsResponse: Codable, Sendable {
+    let sessions: [LoginSession]?
+}
+
+/// POST /me/logout-others: how many other logins were ended.
+nonisolated struct LogoutOthersResponse: Codable, Sendable {
+    let ok: FlexBool?
+    let loggedOut: Int?
+}
+
 #if ADMIN
 nonisolated enum InvoiceStatus: String, Sendable {
     case draft, sent, paid, void, unknown
@@ -578,6 +600,70 @@ nonisolated struct DeviceApprovalAnswer: Codable, Sendable {
     let ok: FlexBool?
     let approved: FlexBool?
     let message: String?
+}
+
+/// One line of GET /admin/security-log.
+nonisolated struct SecurityLogEntry: Decodable, Identifiable, Hashable, Sendable {
+    let id: String
+    let createdAt: String?
+    let action: String?
+    let email: String?
+    let detail: String?
+    let ip: String?
+    let place: String?
+    let device: String?
+    let companyName: String?
+
+    /// A failed or blocked try (login_failed, login_blocked, password_change_failed, password_reset_failed).
+    var isProblem: Bool {
+        let action = action ?? ""
+        return action.hasSuffix("_failed") || action.hasSuffix("_blocked")
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, createdAt, action, email, detail, ip, place, device, companyName
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        // The id may come as a number (SQLite row id) or a string.
+        if let text = try? c.decode(String.self, forKey: .id) {
+            id = text
+        } else {
+            id = String(try c.decode(Int.self, forKey: .id))
+        }
+        createdAt = try c.decodeIfPresent(String.self, forKey: .createdAt)
+        action = try c.decodeIfPresent(String.self, forKey: .action)
+        email = try c.decodeIfPresent(String.self, forKey: .email)
+        detail = try c.decodeIfPresent(String.self, forKey: .detail)
+        ip = try c.decodeIfPresent(String.self, forKey: .ip)
+        place = try c.decodeIfPresent(String.self, forKey: .place)
+        device = try c.decodeIfPresent(String.self, forKey: .device)
+        companyName = try c.decodeIfPresent(String.self, forKey: .companyName)
+    }
+}
+
+/// GET /admin/security-log: a page of entries (newest first), the failed tries in the last 24 hours, and
+/// whether older entries exist.
+nonisolated struct SecurityLogPage: Decodable, Sendable {
+    let entries: [SecurityLogEntry]?
+    let failedLast24h: Int?
+    let more: FlexBool?
+
+    private enum CodingKeys: String, CodingKey {
+        case entries, more
+        // `.convertFromSnakeCase` may turn `failed_last_24h` into `failedLast24h` or `failedLast24H`.
+        case failedLast24h
+        case failedLast24H
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        entries = try c.decodeIfPresent([SecurityLogEntry].self, forKey: .entries)
+        more = try c.decodeIfPresent(FlexBool.self, forKey: .more)
+        failedLast24h = (try? c.decodeIfPresent(Int.self, forKey: .failedLast24h))
+            ?? (try? c.decodeIfPresent(Int.self, forKey: .failedLast24H))
+    }
 }
 #endif
 
@@ -1052,6 +1138,16 @@ final class APIClient {
         _ = try await data("POST", "/me/password", body: ["current_password": current, "new_password": new])
     }
 
+    /// Every place this account is logged in, with `this_one` marking this device.
+    func loginSessions() async throws -> [LoginSession] {
+        try await send("GET", "/me/sessions", as: LoginSessionsResponse.self).sessions ?? []
+    }
+
+    /// Ends every other login on the account; this one stays. Returns how many were ended.
+    func logoutOtherDevices() async throws -> Int {
+        try await send("POST", "/me/logout-others", as: LogoutOthersResponse.self).loggedOut ?? 0
+    }
+
     /// Returns `{ ok, deleted }`; afterwards the token is dead, so the caller signs out locally.
     /// The admin account gets 400. Callers still handle 404/405 in case an older server is running.
     func deleteAccount() async throws {
@@ -1279,6 +1375,17 @@ final class APIClient {
     func exportEverything() async throws -> URL {
         try await downloadFile("/admin/export", fallbackName: "contractorology-portal-backup.json")
     }
+
+    // MARK: Admin: security log
+
+    /// `q` searches, `problems` keeps only failed or blocked tries, `before` (an entry id) loads older entries.
+    func securityLog(search: String?, problemsOnly: Bool, before: String?) async throws -> SecurityLogPage {
+        try await send("GET", "/admin/security-log", query: [
+            "q": search,
+            "problems": problemsOnly ? "1" : nil,
+            "before": before,
+        ])
+    }
     #endif
 }
 
@@ -1428,6 +1535,69 @@ nonisolated struct MultipartForm: Sendable {
         parts.forEach { body.append($0) }
         body.append(Data("--\(boundary)--\r\n".utf8))
         return body
+    }
+}
+
+/// The real type of a file, read from its first bytes the same way the server checks uploads. Used so
+/// photos, signatures and receipts are always sent as a type the server takes, with a matching content type.
+nonisolated enum UploadFileType: Sendable {
+    case jpeg, png, heic, pdf
+
+    var mimeType: String {
+        switch self {
+        case .jpeg: "image/jpeg"
+        case .png: "image/png"
+        case .heic: "image/heic"
+        case .pdf: "application/pdf"
+        }
+    }
+
+    var fileExtension: String {
+        switch self {
+        case .jpeg: "jpg"
+        case .png: "png"
+        case .heic: "heic"
+        case .pdf: "pdf"
+        }
+    }
+
+    /// nil for anything that isn't JPEG, PNG, HEIC or PDF.
+    static func detect(_ data: Data) -> UploadFileType? {
+        let bytes = [UInt8](data.prefix(12))
+        if bytes.starts(with: [0xFF, 0xD8, 0xFF]) { return .jpeg }
+        if bytes.starts(with: [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]) { return .png }
+        if bytes.starts(with: Array("%PDF-".utf8)) { return .pdf }
+        // HEIC: an ISO media file ("ftyp" at byte 4) with a HEIF brand.
+        if bytes.count >= 12, Array(bytes[4..<8]) == Array("ftyp".utf8),
+           let brand = String(bytes: bytes[8..<12], encoding: .ascii),
+           ["heic", "heix", "hevc", "hevx", "heim", "heis", "mif1", "msf1"].contains(brand) {
+            return .heic
+        }
+        return nil
+    }
+
+    /// Re-encodes any image iOS can read as a JPEG. nil if it isn't a readable image.
+    static func jpegData(from data: Data, quality: CGFloat = 0.85) -> Data? {
+        guard let source = CGImageSourceCreateWithData(data as CFData, nil),
+              let image = CGImageSourceCreateImageAtIndex(source, 0, nil) else { return nil }
+        let output = NSMutableData()
+        guard let destination = CGImageDestinationCreateWithData(output, UTType.jpeg.identifier as CFString, 1, nil) else {
+            return nil
+        }
+        CGImageDestinationAddImage(destination, image, [kCGImageDestinationLossyCompressionQuality: quality] as CFDictionary)
+        return CGImageDestinationFinalize(destination) ? output as Data : nil
+    }
+
+    /// Re-encodes any image iOS can read as a PNG. nil if it isn't a readable image.
+    static func pngData(from data: Data) -> Data? {
+        guard let source = CGImageSourceCreateWithData(data as CFData, nil),
+              let image = CGImageSourceCreateImageAtIndex(source, 0, nil) else { return nil }
+        let output = NSMutableData()
+        guard let destination = CGImageDestinationCreateWithData(output, UTType.png.identifier as CFString, 1, nil) else {
+            return nil
+        }
+        CGImageDestinationAddImage(destination, image, nil)
+        return CGImageDestinationFinalize(destination) ? output as Data : nil
     }
 }
 #endif

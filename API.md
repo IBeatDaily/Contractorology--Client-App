@@ -729,3 +729,21 @@ CustomerInvoice: `id, number, kind (weekly, delivery, manual), status (sent or p
 
 ### GET /company/invoices/{id}/pdf
 The invoice PDF, the same one Brandon sends (with proof of delivery photos for delivery invoices). Send the login token.
+
+## Security update (December 2026)
+
+**Logins.** Every failed login now gets the same answer: `401 {"error": "Email or password is incorrect. After several wrong tries an account pauses for 15 minutes, so you can also use Forgot your password."}`, whether the email has no account, the password is wrong or the account is paused. Apps should show the `error` text as is. The per connection limit still answers `429`.
+
+**Session lengths.** Browser logins last 30 days (7 for the admin account), app logins a year. A login not used for 30 days (admin) or 90 days (everyone else) ends, and the next request gets `401`, so the app should send the person back to the login screen.
+
+**`GET /api/me/sessions`** (any login) → `{ "sessions": [ { "created_at", "last_used_at", "device", "this_one" } ] }`
+
+**`POST /api/me/logout-others`** (any login) → `{ "ok": true, "logged_out": 2 }`. Ends every other login on the account. This one stays.
+
+**`POST /api/me/password`** now counts a wrong current password toward the same limit as the login page, and any reset link that's still out stops working once the password changes.
+
+**`GET /api/admin/security-log`** (admin) `?q=` search, `?problems=1` only failed or blocked tries, `?before=<id>` older entries → `{ "entries": [ { "id", "created_at", "action", "email", "detail", "ip", "place", "device", "company_name" } ], "failed_last_24h": 3, "more": true }`. Actions: login, login_failed, login_blocked, logout, logout_others, password_changed, password_change_failed, password_reset, password_reset_failed, reset_requested, reset_link_made, account_deleted, two_step_on, two_step_off, backup_codes_new, signup, invite_made, user_removed, user_restored, device_approval_sent, device_approved, device_denied, device_removed, card_charged, backup_downloaded, export_downloaded.
+
+**Uploads.** Photos, signatures and receipts are checked by their first bytes, not by the type the app says. Photos must be JPEG, PNG, HEIC or WebP, signatures PNG or JPEG, receipts one of those or a PDF. Anything else gets `400`.
+
+**Backups.** Nightly backups and Download everything now are locked with the `BACKUP_KEY` secret (AES-256-GCM). `scripts/restore-from-backup.mjs` asks for the key when it opens one.
