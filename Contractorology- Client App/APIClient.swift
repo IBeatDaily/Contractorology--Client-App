@@ -262,10 +262,17 @@ nonisolated struct Company: Codable, Identifiable, Hashable, Sendable {
     let updatedAt: String?
     let lastDeliveryAt: String?
     let lastInvoiceDate: String?
+    #if ADMIN
+    /// Whether new invoices for this client show the pay link. Missing (older cached clients) means on.
+    var payOnline: FlexBool? = nil
+    #endif
 
     var isDayRate: Bool { billing == "day_rate" }
     var billingLabel: String { isDayRate ? "Day rate" : "Per delivery" }
     var isArchived: Bool { archived?.value ?? false }
+    #if ADMIN
+    var isPayOnline: Bool { payOnline?.value ?? true }
+    #endif
 }
 
 #if ADMIN
@@ -489,8 +496,11 @@ nonisolated struct Invoice: Codable, Identifiable, Hashable, Sendable {
     var paidVia: String? = nil
     /// The card on file for the invoice's delivery, if any.
     var card: InvoiceCard? = nil
+    /// Whether the PDF and `pay_url` carry the pay link. Missing (older cached invoices) means on.
+    var payOnline: FlexBool? = nil
 
     var statusKind: InvoiceStatus { InvoiceStatus(rawValue: status ?? "") ?? .unknown }
+    var isPayOnline: Bool { payOnline?.value ?? true }
     var numberText: String { number.map { "#\($0)" } ?? "#—" }
 
     /// Sent and the due date (a plain YYYY-MM-DD) is before today.

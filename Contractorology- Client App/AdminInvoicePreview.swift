@@ -27,6 +27,8 @@ struct InvoicePreviewSheet: View {
     @State private var mailUnavailableMessage: String?
     @State private var errorMessage: String?
     @State private var copiedNotice = false
+    /// The load started by the pay link switch (a newer switch cancels the older one).
+    @State private var reloadTask: Task<Void, Never>?
 
     private var store: InvoiceStore { .shared }
 
@@ -89,6 +91,10 @@ struct InvoicePreviewSheet: View {
                                     copiedNotice = true
                                 }
                             }
+                            if let shown = invoice ?? currentInvoice(),
+                               shown.statusKind == .draft || shown.statusKind == .sent {
+                                Toggle("Show pay link", systemImage: "creditcard", isOn: payLinkBinding(shown))
+                            }
                         } label: {
                             Image(systemName: "ellipsis.circle")
                                 .accessibilityLabel("More")
@@ -97,6 +103,7 @@ struct InvoicePreviewSheet: View {
                 }
             }
             .task { await load() }
+            .onDisappear { reloadTask?.cancel() }
             .fileExporter(
                 isPresented: $exporting,
                 document: InvoicePDFFile(data: pdfData ?? Data()),
@@ -161,6 +168,8 @@ struct InvoicePreviewSheet: View {
             if !Connectivity.shared.isOnline { break }
             try? await Task.sleep(for: .milliseconds(500))
         }
+        // A newer load (from the pay link switch) took over.
+        if Task.isCancelled { return }
 
         guard let current = currentInvoice(), !current.isNumberPending,
               !current.id.hasPrefix(InvoiceDraft.localPrefix) else {
@@ -182,8 +191,27 @@ struct InvoicePreviewSheet: View {
             pdfData = try Data(contentsOf: url)
             pdfURL = url
         } catch {
+            if Task.isCancelled { return }
             invoice = current
             problem = userMessage(for: error) ?? "The PDF couldn't be loaded."
+        }
+    }
+
+    /// "Show pay link": shows the new value right away, queues it through the outbox (works offline),
+    /// then loads again so the PDF and Copy pay link match.
+    private func payLinkBinding(_ shown: Invoice) -> Binding<Bool> {
+        Binding {
+            shown.isPayOnline
+        } set: { newValue in
+            guard newValue != shown.isPayOnline else { return }
+            let target = currentInvoice() ?? shown
+            store.updateFields(["pay_online": newValue], on: target)
+            var updated = store.invoice(id: target.id) ?? target
+            updated.payOnline = FlexBool(newValue)
+            if !newValue { updated.payUrl = nil }
+            invoice = updated
+            reloadTask?.cancel()
+            reloadTask = Task { await load() }
         }
     }
 

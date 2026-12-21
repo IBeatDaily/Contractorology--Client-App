@@ -36,6 +36,8 @@ struct ClientFormView: View {
     @State private var address = AddressValue()
     @State private var billing = "per_delivery"
     @State private var termsDays = 10
+    /// New per delivery clients start on.
+    @State private var payOnline = true
     @State private var filled = false
 
     @State private var saving = false
@@ -83,12 +85,13 @@ struct ClientFormView: View {
                 .brandRow()
 
                 Section("Billing") {
-                    Picker("Billing", selection: $billing) {
+                    Picker("Billing", selection: billingSelection) {
                         Text("Per delivery").tag("per_delivery")
                         Text("Day rate").tag("day_rate")
                     }
                     .pickerStyle(.segmented)
                     Stepper("Payment terms: \(termsDays) days", value: $termsDays, in: 0...120)
+                    Toggle("Show pay link on their invoices", isOn: $payOnline)
                 }
                 .brandRow()
 
@@ -170,6 +173,18 @@ struct ClientFormView: View {
             address = AddressValue(text: c.address ?? "")
             billing = c.billing ?? "per_delivery"
             termsDays = c.termsDays ?? 10
+            payOnline = c.isPayOnline
+        }
+    }
+
+    /// Switching to day rate turns the pay link off (it can be turned back on). Done here rather than in
+    /// onChange so filling in a saved day rate client never touches its setting.
+    private var billingSelection: Binding<String> {
+        Binding {
+            billing
+        } set: { newValue in
+            if newValue == "day_rate", billing != "day_rate" { payOnline = false }
+            billing = newValue
         }
     }
 
@@ -183,6 +198,8 @@ struct ClientFormView: View {
             "billing": billing,
             "terms_days": termsDays,
         ]
+        // Only when it changed (or for a new client), so saving other fields never resets it.
+        if editing.map({ $0.isPayOnline != payOnline }) ?? true { body["pay_online"] = payOnline }
         if allowDuplicate { body["allow_duplicate"] = true }
         return body
     }

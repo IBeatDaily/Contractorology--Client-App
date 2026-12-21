@@ -119,6 +119,10 @@ final class InvoiceStore {
             merged["credits"] = amounts.filter { $0 < 0 }.reduce(0, +)
             merged["total"] = InvoiceDraft.cents(amounts.reduce(0, +))
         }
+        // The portal sends no pay_url while the pay link is off, so a queued "off" hides it here too.
+        if let payOnline = body["pay_online"] as? Bool, !payOnline {
+            merged["pay_url"] = NSNull()
+        }
         if let status = body["status"] as? String {
             let now = APIClient.isoString(from: .now)
             switch status {
