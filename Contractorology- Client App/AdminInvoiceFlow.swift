@@ -9,11 +9,26 @@ import QuickLook
 import SwiftUI
 import UIKit
 
+/// `PATCH /invoices/{id}` with `status: sent`: `{ "invoice", "card_charge" }`. Marking an invoice sent charges
+/// the delivery's card when it has one `held` or `saved`.
+nonisolated struct InvoiceSentResponse: Decodable, Sendable {
+    let invoice: Invoice
+    var cardCharge: CardChargeResult?
+}
+
+/// `POST /invoices/{id}/charge-card`: `{ "invoice"?, "card_charge" }`.
+nonisolated struct InvoiceCardChargeResponse: Decodable, Sendable {
+    var invoice: Invoice?
+    var cardCharge: CardChargeResult?
+}
+
 /// Preview and Send for one invoice at a time.
 ///
 /// Send: fetch the invoice fresh (for its email, total, and status), download the PDF from the server,
 /// then open Mail with the PDF attached. Without a Mail account it falls back to the share sheet and asks
-/// "Did you send it?" afterwards. Sent invoices are marked with `PATCH /invoices/{id}`.
+/// "Did you send it?" afterwards. Sent invoices are marked with `PATCH /invoices/{id}`, which can charge
+/// the card on file: when it will, the amount and card are confirmed before Mail opens, and the card
+/// result is shown afterwards with Try again (only ever on a tap, never automatically).
 @Observable
 final class InvoiceFlow {
     struct PreviewFile: Identifiable {
@@ -46,6 +61,60 @@ final class InvoiceFlow {
         let deliveryTitle: String?
     }
 
+    /// "Charge $X to Visa ending 1111?" before something that charges the card.
+    struct CardPrompt: Identifiable {
+        enum Next {
+            /// Open Mail (or the share sheet) for this invoice.
+            case compose(deliveryTitle: String?)
+            /// Mark it sent (Mark as Sent, or Mail already sent it from another screen).
+            case markSent
+            /// `POST /invoices/{id}/charge-card` (Try again).
+            case chargeCard
+        }
+
+        let id = UUID()
+        let invoice: Invoice
+        let next: Next
+
+        var amount: String { Fmt.invoiceMoney(invoice.due) }
+        var cardName: String { invoice.card?.label?.nilIfBlank ?? "the card on file" }
+
+        var title: String {
+            switch next {
+            case .chargeCard: "Charge \(amount) to \(cardName)?"
+            case .compose, .markSent: "Sending charges \(amount) to \(cardName)"
+            }
+        }
+
+        var message: String {
+            switch next {
+            case .chargeCard:
+                "Only the amount due on invoice \(invoice.numberLabel) is charged."
+            case .compose:
+                "Invoice \(invoice.numberLabel) uses the card on file. Once the email is sent and the invoice is "
+                    + "marked sent, \(amount) is charged to \(cardName)."
+            case .markSent:
+                "Marking invoice \(invoice.numberLabel) sent charges \(amount) to \(cardName)."
+            }
+        }
+
+        var button: String {
+            switch next {
+            case .chargeCard: "Charge \(amount)"
+            case .compose: "Continue to Email"
+            case .markSent: "Mark Sent and Charge \(amount)"
+            }
+        }
+    }
+
+    /// A `card_charge` from sending or charging, shown with Try again when it was declined or Square
+    /// couldn't be reached.
+    struct CardResult: Identifiable {
+        let id = UUID()
+        let invoice: Invoice
+        let result: CardChargeResult
+    }
+
     /// Shown as a spinner over the screen while something downloads.
     private(set) var busyMessage: String?
     var preview: PreviewFile?
@@ -55,9 +124,16 @@ final class InvoiceFlow {
     /// Set after the share sheet closes, to ask "Did you send it?"
     var askDidSend: Invoice?
     var errorMessage: String?
+    var cardPrompt: CardPrompt?
+    /// Shown as a sheet unless `onCardCharge` handles it.
+    var cardResult: CardResult?
 
-    /// Called after the invoice was marked sent, with a short confirmation to show.
-    var onChanged: ((String) -> Void)?
+    /// Called after the invoice changed, with a short confirmation to show (nil: just reload).
+    var onChanged: ((String?) -> Void)?
+    /// Called with the server's copy after marking sent or charging.
+    var onSaved: ((Invoice) -> Void)?
+    /// Shows a `card_charge` on the screen itself (the delivery screens). Without it a sheet shows it.
+    var onCardCharge: ((CardChargeResult) -> Void)?
 
     private let api: APIClient
 
@@ -96,7 +172,7 @@ final class InvoiceFlow {
                 )
                 return
             }
-            try await compose(invoice, deliveryTitle: deliveryTitle)
+            try await composeOrConfirm(invoice, deliveryTitle: deliveryTitle)
         }
     }
 
@@ -104,7 +180,93 @@ final class InvoiceFlow {
         run("Getting the PDF…") { [self] in
             // Fetch again so the PDF and total are current.
             let fresh = try await api.invoice(id: prompt.invoice.id)
-            try await compose(fresh, deliveryTitle: prompt.deliveryTitle)
+            try await composeOrConfirm(fresh, deliveryTitle: prompt.deliveryTitle)
+        }
+    }
+
+    /// Asks first when sending will charge the card, otherwise opens Mail.
+    private func composeOrConfirm(_ invoice: Invoice, deliveryTitle: String?) async throws {
+        if Self.sendingChargesCard(invoice) {
+            cardPrompt = CardPrompt(invoice: invoice, next: .compose(deliveryTitle: deliveryTitle))
+        } else {
+            try await compose(invoice, deliveryTitle: deliveryTitle)
+        }
+    }
+
+    /// The card prompt was confirmed.
+    func confirmCard(_ prompt: CardPrompt) {
+        switch prompt.next {
+        case .compose(let deliveryTitle):
+            run("Getting the PDF…") { [self] in
+                try await compose(prompt.invoice, deliveryTitle: deliveryTitle)
+            }
+        case .markSent:
+            markSent(prompt.invoice)
+        case .chargeCard:
+            chargeCard(prompt.invoice)
+        }
+    }
+
+    // MARK: - The card on file
+
+    /// Marking this invoice sent charges the delivery's card (`held` or `saved`) for what's due. The server
+    /// only charges when a draft becomes sent, so an invoice already sent is emailed again with no card
+    /// prompt (Charge card is the way to charge it then).
+    static func sendingChargesCard(_ invoice: Invoice) -> Bool {
+        guard ["held", "saved"].contains(invoice.card?.status ?? "") else { return false }
+        guard invoice.statusKind == .draft else { return false }
+        return (invoice.due ?? 0) > 0
+    }
+
+    /// Delivery invoices (and any with a card) are marked sent online, never through the outbox, so the
+    /// card result can be shown and a charge never happens later on its own.
+    static func sendsOnline(_ invoice: Invoice) -> Bool {
+        invoice.deliveryId?.nilIfBlank != nil || invoice.card != nil
+    }
+
+    /// Mark as Sent from a list or editor: confirms the card first when sending will charge it.
+    /// `reopening` is Reopen as Sent on a paid invoice.
+    func markSentAsking(_ invoice: Invoice, reopening: Bool = false) {
+        guard !isBusy else { return }
+        run("Checking the invoice…") { [self] in
+            // Fresh, so the amount and card in the prompt are current.
+            let fresh = (try? await api.invoice(id: invoice.id)) ?? invoice
+            if Self.sendingChargesCard(fresh) {
+                cardPrompt = CardPrompt(invoice: fresh, next: .markSent)
+            } else if fresh.statusKind != .paid || reopening {
+                busyMessage = "Marking sent…"
+                try await markSentWork(fresh)
+            }
+        }
+    }
+
+    /// Try again after a declined card or Square error: confirms the amount and card first.
+    func retryCharge(_ invoice: Invoice) {
+        run("Checking the invoice…") { [self] in
+            let fresh = try await api.invoice(id: invoice.id)
+            cardPrompt = CardPrompt(invoice: fresh, next: .chargeCard)
+        }
+    }
+
+    /// `POST /invoices/{id}/charge-card`. Charges only the balance, and only after a tap.
+    private func chargeCard(_ invoice: Invoice) {
+        run("Charging the card…") { [self] in
+            do {
+                let response: InvoiceCardChargeResponse = try await api.send(
+                    "POST", "/invoices/\(invoice.id)/charge-card", body: [:])
+                var updated = response.invoice
+                if updated == nil { updated = try? await api.invoice(id: invoice.id) }
+                let current = updated ?? invoice
+                saved(current)
+                if let result = response.cardCharge { show(result, invoice: current) }
+                onChanged?(nil)
+            } catch let error as APIError where Self.isUnconfirmed(error) {
+                errorMessage = "Couldn't confirm this went through. The invoice was reloaded, so check it "
+                    + "before trying again."
+                await reloadAfterLostAnswer(invoice)
+            } catch let error as APIError where error.isOffline {
+                errorMessage = "Charging the card needs signal. Nothing was charged, so try again once you're online."
+            }
         }
     }
 
@@ -141,18 +303,89 @@ final class InvoiceFlow {
     }
 
     /// `PATCH /invoices/{id}` with `status: sent`. A Paid invoice is left as Paid (re-sending a copy
-    /// shouldn't undo the payment).
+    /// shouldn't undo the payment). The card prompt (when it applies) was already confirmed.
     func markSent(_ invoice: Invoice) {
         if invoice.statusKind == .paid {
             onChanged?("Invoice \(invoice.numberLabel) sent (still marked Paid)")
             return
         }
+        markSentNow(invoice)
+    }
+
+    private func markSentNow(_ invoice: Invoice) {
         run("Marking sent…") { [self] in
-            var body: JSONBody = ["status": "sent"]
-            if let email = invoice.billToEmail?.nilIfBlank { body["sent_to"] = email }
-            _ = try await api.updateInvoice(id: invoice.id, body)
-            onChanged?("Invoice \(invoice.numberLabel) marked sent")
+            try await markSentWork(invoice)
         }
+    }
+
+    private func markSentWork(_ invoice: Invoice) async throws {
+        // Edits still waiting in the outbox go first, so the card is charged the right amount.
+        try await waitForUploads(invoice)
+        var body: JSONBody = ["status": "sent"]
+        if let email = invoice.sentTo?.nilIfBlank ?? invoice.billToEmail?.nilIfBlank { body["sent_to"] = email }
+        do {
+            let response: InvoiceSentResponse = try await api.send("PATCH", "/invoices/\(invoice.id)", body: body)
+            saved(response.invoice)
+            if let result = response.cardCharge { show(result, invoice: response.invoice) }
+            onChanged?(response.invoice.statusKind == .paid
+                       ? "Invoice \(invoice.numberLabel) sent and paid"
+                       : "Invoice \(invoice.numberLabel) marked sent")
+        } catch let error as APIError where Self.isUnconfirmed(error) {
+            errorMessage = "Couldn't confirm this went through. The invoice was reloaded, so check it "
+                + "before trying again."
+            await reloadAfterLostAnswer(invoice)
+        } catch let error as APIError where error.isOffline {
+            errorMessage = "Marking invoice \(invoice.numberLabel) sent needs signal. Nothing was changed, so "
+                + "try again once you're online."
+        }
+    }
+
+    /// Waits (up to 20 seconds) for this invoice's queued edits to reach the portal.
+    private func waitForUploads(_ invoice: Invoice) async throws {
+        let store = InvoiceStore.shared
+        guard !store.pendingItems(for: invoice).isEmpty else { return }
+        Outbox.shared.resume()
+        let deadline = Date.now.addingTimeInterval(20)
+        while Date.now < deadline, !store.pendingItems(for: invoice).isEmpty, Connectivity.shared.isOnline {
+            try await Task.sleep(for: .milliseconds(500))
+        }
+        if !store.pendingItems(for: invoice).isEmpty {
+            throw APIError.server(status: 409, message: "Changes to invoice \(invoice.numberLabel) are still "
+                + "waiting to upload. Nothing was sent. Try again once they've gone through (see the outbox).")
+        }
+    }
+
+    private func saved(_ invoice: Invoice) {
+        let store = InvoiceStore.shared
+        if store.invoice(id: invoice.id) != nil, store.pendingItems(for: invoice).isEmpty {
+            store.serverSaved(invoice, clientRef: invoice.clientRef)
+        }
+        onSaved?(invoice)
+    }
+
+    private func show(_ result: CardChargeResult, invoice: Invoice) {
+        if let onCardCharge {
+            onCardCharge(result)
+        } else {
+            cardResult = CardResult(invoice: invoice, result: result)
+        }
+    }
+
+    /// A timeout, a connection lost after sending, an unreadable answer or a server failure (5xx).
+    private static func isUnconfirmed(_ error: APIError) -> Bool {
+        error.mayHaveReachedServer || (error.status ?? 0) >= 500
+    }
+
+    /// Reloads the invoice (and the screen) after an answer was lost, before another try is allowed.
+    private func reloadAfterLostAnswer(_ invoice: Invoice) async {
+        busyMessage = "Reloading…"
+        if let fresh = try? await api.invoice(id: invoice.id) {
+            saved(fresh)
+            if cardResult?.invoice.id == fresh.id, let result = cardResult?.result {
+                cardResult = CardResult(invoice: fresh, result: result)
+            }
+        }
+        onChanged?(nil)
     }
 
     // MARK: - Internals
@@ -345,6 +578,19 @@ struct InvoiceFlowModifier: ViewModifier {
                 Text("Yes marks invoice \(invoice.numberLabel) as sent.")
             }
             .alert(
+                flow.cardPrompt?.title ?? "",
+                isPresented: Binding(get: { flow.cardPrompt != nil }, set: { if !$0 { flow.cardPrompt = nil } }),
+                presenting: flow.cardPrompt
+            ) { prompt in
+                Button(prompt.button) { flow.confirmCard(prompt) }
+                Button("Cancel", role: .cancel) {}
+            } message: { prompt in
+                Text(prompt.message)
+            }
+            .sheet(item: $flow.cardResult) { card in
+                InvoiceCardResultSheet(flow: flow, card: card)
+            }
+            .alert(
                 "Invoice problem",
                 isPresented: Binding(get: { flow.errorMessage != nil }, set: { if !$0 { flow.errorMessage = nil } })
             ) {
@@ -359,6 +605,43 @@ struct InvoiceFlowModifier: ViewModifier {
                         .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 16))
                 }
             }
+    }
+}
+
+/// The card result after sending or charging, with Try again for a declined card or a Square error.
+private struct InvoiceCardResultSheet: View {
+    let flow: InvoiceFlow
+    let card: InvoiceFlow.CardResult
+
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        NavigationStack {
+            List {
+                Section {
+                    CardChargeResultView(result: card.result, isBusy: flow.isBusy) {
+                        dismiss()
+                        flow.retryCharge(card.invoice)
+                    }
+                }
+                .brandRow()
+                Section {
+                    LabeledContent("Invoice", value: card.invoice.numberLabel)
+                    LabeledContent("Amount due", value: Fmt.invoiceMoney(card.invoice.due))
+                }
+                .brandRow()
+            }
+            .listStyle(.insetGrouped)
+            .brandListBackground()
+            .navigationTitle("Card")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Done") { dismiss() }
+                }
+            }
+        }
+        .presentationDetents([.medium])
     }
 }
 

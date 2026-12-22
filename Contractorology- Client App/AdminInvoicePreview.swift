@@ -27,6 +27,10 @@ struct InvoicePreviewSheet: View {
     @State private var mailUnavailableMessage: String?
     @State private var errorMessage: String?
     @State private var copiedNotice = false
+    /// Marks delivery invoices sent online and shows the card result.
+    @State private var flow = InvoiceFlow()
+    /// Sending this draft charges the card on file: confirmed before Mail opens.
+    @State private var cardConfirm: Invoice?
     /// The load started by the pay link switch (a newer switch cancels the older one).
     @State private var reloadTask: Task<Void, Never>?
 
@@ -120,8 +124,13 @@ struct InvoicePreviewSheet: View {
                     switch result {
                     case .sent:
                         // Emailing a draft sends it: mark it Sent (a Paid or Sent invoice is left as is).
+                        // Delivery invoices go online (it can charge the card); others through the outbox.
                         if let invoice, invoice.statusKind == .draft {
-                            store.setStatus(.sent, on: invoice, rate: FinanceSettingsStore.shared.dayRate)
+                            if InvoiceFlow.sendsOnline(invoice) {
+                                flow.markSent(invoice)
+                            } else {
+                                store.setStatus(.sent, on: invoice, rate: FinanceSettingsStore.shared.dayRate)
+                            }
                         }
                     case .failed:
                         errorMessage = error?.localizedDescription ?? "The email couldn't be sent."
@@ -141,6 +150,24 @@ struct InvoicePreviewSheet: View {
             }
             .alert("Pay link copied", isPresented: $copiedNotice) {
                 Button("OK") {}
+            }
+            .alert(
+                cardConfirm.map { "Sending charges \(Fmt.invoiceMoney($0.due)) to \(Self.cardName($0))" } ?? "",
+                isPresented: Binding(get: { cardConfirm != nil }, set: { if !$0 { cardConfirm = nil } }),
+                presenting: cardConfirm
+            ) { invoice in
+                Button("Continue to Email") { openMail(invoice) }
+                Button("Cancel", role: .cancel) {}
+            } message: { invoice in
+                Text("Invoice \(invoice.numberLabel) uses the card on file. Once the email is sent and the invoice is "
+                     + "marked sent, \(Fmt.invoiceMoney(invoice.due)) is charged to \(Self.cardName(invoice)).")
+            }
+            .modifier(InvoiceFlowModifier(flow: flow))
+            .onAppear {
+                flow.onChanged = { _ in
+                    reloadTask?.cancel()
+                    reloadTask = Task { await load() }
+                }
             }
             .errorAlert($errorMessage)
         }
@@ -225,11 +252,25 @@ struct InvoicePreviewSheet: View {
 
     /// Opens a new email to the client with the PDF attached (the invoice app's subject and message).
     private func emailInvoice() {
-        guard let invoice, let pdfData, let number = invoice.number else { return }
+        guard let invoice, pdfData != nil, invoice.number != nil else { return }
         guard MFMailComposeViewController.canSendMail() else {
             mailUnavailableMessage = "Mail isn't set up on this device. Use Share to send the PDF with another email app."
             return
         }
+        // Emailing a draft marks it sent, which charges the card on file: confirm the amount and card first.
+        if invoice.statusKind == .draft && InvoiceFlow.sendingChargesCard(invoice) {
+            cardConfirm = invoice
+        } else {
+            openMail(invoice)
+        }
+    }
+
+    private static func cardName(_ invoice: Invoice) -> String {
+        invoice.card?.label?.nilIfBlank ?? "the card on file"
+    }
+
+    private func openMail(_ invoice: Invoice) {
+        guard let pdfData, let number = invoice.number else { return }
         let business = FinanceSettingsStore.shared.business
         let client = session.clients.client(id: invoice.companyId)
         let to = invoice.billToEmail?.nilIfBlank

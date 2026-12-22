@@ -58,6 +58,10 @@ final class AdminDeliveryDetailModel {
     var lastCardCharge: CardChargeResult?
     /// `rates.waiting`, for the waiting charge math.
     private(set) var waitingRates: RateWaiting = .standard
+    /// `rates.overnight`, the overnight hold price per night by load type (nil until the rates load).
+    private(set) var overnightRates: RateOvernight?
+    /// The full invoice, once the Payment screen loaded it. Reloaded with the delivery after a change.
+    private(set) var invoice: Invoice?
     private(set) var isLoading = false
     /// True while a change is being sent.
     private(set) var isUpdating = false
@@ -116,7 +120,10 @@ final class AdminDeliveryDetailModel {
             show(cached)
         }
 
-        if let waiting = (try? await api.rates())?.waiting { waitingRates = waiting }
+        if let rates = try? await api.rates() {
+            if let waiting = rates.waiting { waitingRates = waiting }
+            if let overnight = rates.overnight { overnightRates = overnight }
+        }
 
         do {
             let detail = try await api.delivery(id: id)
@@ -259,6 +266,9 @@ final class AdminDeliveryDetailModel {
             didChange(outbox.overlay(response.delivery))
             await load()
             return true
+        } catch let error as APIError where Self.isUnconfirmed(error) {
+            await reloadAfterLostAnswer()
+            return false
         } catch let error as APIError where error.isOffline {
             actionError = "Cancelling needs signal. Nothing was changed, so try again once you're online."
             return false
@@ -402,54 +412,87 @@ final class AdminDeliveryDetailModel {
         let body = IssueResolveRequest(resolved: resolved, resolution: resolved ? resolution?.trimmed.nilIfBlank : nil)
         return await online { [self] in
             let _: EmptyResponse = try await api.send(.patch, "/issues/\(issue.id)", body: body)
-        }
+        } == .done
     }
 
     // MARK: - Waiting, added charges and the card (online only, never through the outbox)
 
     /// `POST /deliveries/{id}/wait-charge`. Both 0 means no charge. `chargeCard: false` keeps it off the
     /// card on file. Returns true when the server saved it.
+    @discardableResult
     func decideWaiting(pickupMinutes: Int, dropoffMinutes: Int, chargeCard: Bool?) async -> Bool {
         let body = WaitChargeRequest(pickupMinutes: pickupMinutes, dropoffMinutes: dropoffMinutes, chargeCard: chargeCard)
         return await online { [self] in
             let response: DeliveryChangeResponse = try await api.send(.post, "/deliveries/\(id)/wait-charge", body: body)
             apply(response)
-        }
+        } == .done
+    }
+
+    /// What happened to an added charge.
+    enum AddChargeOutcome {
+        /// The server saved it (or it was found after a lost answer).
+        case added
+        /// No answer came back and it isn't on the delivery after reloading: it may still be saved, so a retry
+        /// must send exactly the same charge with the same `client_id`.
+        case unconfirmed
+        /// The server answered with an error (like 400 or 409): nothing was saved.
+        case rejected
+        /// It never left the phone: nothing was saved.
+        case notSent
     }
 
     /// `POST /deliveries/{id}/charges`. The request's `client_id` is kept by the caller and sent again on a
     /// retry, so a charge is never added twice.
-    func addCharge(_ request: AddChargeRequest) async -> Bool {
-        await online { [self] in
+    func addCharge(_ request: AddChargeRequest) async -> AddChargeOutcome {
+        let before = Set(charges.map(\.id))
+        let outcome = await online { [self] in
             let response: DeliveryChangeResponse = try await api.send(.post, "/deliveries/\(id)/charges", body: request)
             apply(response)
+        }
+        switch outcome {
+        case .done:
+            return .added
+        case .unconfirmed:
+            // Reloaded already: the charge is there when its client_id came back, or a new one appeared.
+            let found = charges.contains { charge in
+                if let clientID = charge.clientId { return clientID == request.clientId }
+                return !before.contains(charge.id)
+            }
+            return found ? .added : .unconfirmed
+        case .rejected:
+            return .rejected
+        case .notSent:
+            return .notSent
         }
     }
 
     /// `DELETE /charges/{id}` (until the invoice is sent).
+    @discardableResult
     func deleteCharge(_ charge: DeliveryCharge) async -> Bool {
         await online { [self] in
             _ = try await api.data("DELETE", "/charges/\(charge.id)")
             charges.removeAll { $0.id == charge.id }
-        }
+        } == .done
     }
 
     /// `POST /invoices/{id}/charge-card`: only ever when Brandon taps (never automatically). The server never
     /// charges more than the balance, so a second tap is safe.
+    @discardableResult
     func chargeCard(invoiceID: String) async -> Bool {
         await online { [self] in
             let response: DeliveryChangeResponse = try await api.send(
                 .post, "/invoices/\(invoiceID)/charge-card", body: EmptyBody())
             lastCardCharge = response.cardCharge
-        }
+        } == .done
     }
 
     /// `DELETE /deliveries/{id}/cancel-fee`: voids the draft invoice and releases any hold.
+    @discardableResult
     func removeCancelFee() async -> Bool {
         await online { [self] in
             let response: DeliveryChangeResponse = try await api.send(.delete, "/deliveries/\(id)/cancel-fee")
             apply(response)
-        }
+        } == .done
     }
 
     private func apply(_ response: DeliveryChangeResponse) {
@@ -458,21 +501,69 @@ final class AdminDeliveryDetailModel {
         if let cardCharge = response.cardCharge { lastCardCharge = cardCharge }
     }
 
-    /// Runs one online change with the busy flag, then reloads. Shows the error and returns false on failure.
-    private func online(_ work: @escaping () async throws -> Void) async -> Bool {
-        guard !isUpdating else { return false }
+    /// How an online change ended.
+    enum OnlineOutcome: Equatable {
+        case done
+        /// The request may have reached the server but no answer came back. Already reloaded.
+        case unconfirmed
+        /// The server answered with an error, so nothing was changed.
+        case rejected
+        /// It never left the phone, so nothing was changed.
+        case notSent
+    }
+
+    /// Runs one online change with the busy flag, then reloads. On failure shows what happened: after a lost
+    /// answer the delivery and invoice are reloaded (still busy) before another try is allowed.
+    private func online(_ work: @escaping () async throws -> Void) async -> OnlineOutcome {
+        guard !isUpdating else { return .notSent }
         isUpdating = true
         defer { isUpdating = false }
         do {
             try await work()
             await load()
-            return true
+            await reloadInvoice()
+            return .done
+        } catch let error as APIError where Self.isUnconfirmed(error) {
+            await reloadAfterLostAnswer()
+            return .unconfirmed
         } catch let error as APIError where error.isOffline {
             actionError = "This needs signal. Nothing was changed, so try again once you're online."
-            return false
+            return .notSent
         } catch {
             report(error)
-            return false
+            return .rejected
+        }
+    }
+
+    /// A timeout, a connection lost after sending, an answer that couldn't be read, or a server failure (5xx):
+    /// the server may have finished the change.
+    private static func isUnconfirmed(_ error: APIError) -> Bool {
+        error.mayHaveReachedServer || (error.status ?? 0) >= 500
+    }
+
+    /// Says the change couldn't be confirmed and reloads the delivery and invoice, so what's shown is what the
+    /// server has before Brandon tries again.
+    private func reloadAfterLostAnswer() async {
+        await load()
+        await reloadInvoice()
+        actionError = "Couldn't confirm this went through. The delivery and invoice were reloaded, so check "
+            + "them before trying again."
+    }
+
+    /// The full invoice (amount due, paid amount, pay link and card). Only once the Payment screen has
+    /// loaded it (`force`), so the delivery screen doesn't fetch it for nothing.
+    @discardableResult
+    func reloadInvoice(force: Bool = false) async -> Error? {
+        guard force || invoice != nil else { return nil }
+        guard let invoiceID = delivery?.invoice?.id else {
+            invoice = nil
+            return nil
+        }
+        do {
+            invoice = try await api.invoice(id: invoiceID)
+            return nil
+        } catch {
+            return error
         }
     }
 

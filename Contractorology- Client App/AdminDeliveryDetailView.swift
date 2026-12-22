@@ -165,13 +165,13 @@ struct AdminDeliveryDetailView: View {
         }
         .sheet(isPresented: v.$showAddCharge) {
             if let delivery = v.model.delivery {
-                AddChargeSheet(delivery: delivery) { request in
-                    let added = await v.model.addCharge(request)
-                    if added {
+                AddChargeSheet(delivery: delivery, overnightRates: v.model.overnightRates) { request in
+                    let outcome = await v.model.addCharge(request)
+                    if outcome == .added {
                         v.successCount += 1
                         v.toast = "Charge added"
                     }
-                    return added
+                    return outcome
                 }
             }
         }
@@ -254,9 +254,10 @@ struct AdminDeliveryDetailView: View {
         .modifier(InvoiceFlowModifier(flow: invoiceFlow))
         .onAppear {
             invoiceFlow.onChanged = { message in
-                toast = message
+                if let message { toast = message }
                 Task { await model.load() }
             }
+            invoiceFlow.onCardCharge = { result in model.lastCardCharge = result }
         }
         .overlay(alignment: .top) { toastView }
         .modifier(PhotoCaptureModifier(

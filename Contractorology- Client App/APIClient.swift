@@ -407,6 +407,8 @@ nonisolated struct DeliveryCharge: Codable, Hashable, Identifiable, Sendable {
     let type: String?
     let label: String?
     let amount: Double?
+    /// The `client_id` it was added with, when the server sends it back.
+    var clientId: String? = nil
 }
 
 /// `card_charge`: what happened when a card on file was charged. Null means it wasn't charged.
@@ -972,6 +974,21 @@ nonisolated struct RateWaiting: Codable, Sendable {
     }
 }
 
+/// `rates.overnight`. Every price is optional so a partial answer never stops the rates from loading.
+nonisolated struct RateOvernight: Codable, Sendable {
+    let bed: Double?
+    let pipeRack: Double?
+    let trailer: Double?
+
+    func price(for type: LoadType) -> Double? {
+        switch type {
+        case .bed: bed
+        case .pipeRack: pipeRack
+        case .trailer: trailer
+        }
+    }
+}
+
 nonisolated struct Rates: Codable, Sendable {
     let zones: [RateZone]?
     let longDistance: LongDistance?
@@ -980,6 +997,8 @@ nonisolated struct Rates: Codable, Sendable {
     var arrival: RateArrival? = nil
     /// `{ "free_minutes": 30, "block_minutes": 15, "price": 15 }` per stop.
     var waiting: RateWaiting? = nil
+    /// `{ "bed": 75, "pipe_rack": 75, "trailer": 100 }`: the overnight hold price per night by load type.
+    var overnight: RateOvernight? = nil
     let notes: [String]?
     let rateSheetUrl: String?
 
@@ -1049,7 +1068,9 @@ enum APIError: LocalizedError {
     case server(status: Int, message: String)
     /// The token is missing, expired or revoked.
     case unauthorized(String)
-    case network(String)
+    /// The request failed on the way. `mayHaveReachedServer` is true when it may already have been sent
+    /// (a timeout or a dropped connection), so the server could have finished it.
+    case network(String, mayHaveReachedServer: Bool = false)
     case decoding(String)
     #if ADMIN
     /// 409 from POST /admin/companies: a client like this already exists. Nothing was saved.
@@ -1084,9 +1105,19 @@ enum APIError: LocalizedError {
         return false
     }
 
+    /// The server may have done the work even though no answer came back: a timeout or dropped connection
+    /// after the request was sent, or an answer that couldn't be read.
+    var mayHaveReachedServer: Bool {
+        switch self {
+        case .network(_, let maybe): maybe
+        case .decoding: true
+        default: false
+        }
+    }
+
     var errorDescription: String? {
         switch self {
-        case .server(_, let message), .unauthorized(let message), .network(let message), .decoding(let message),
+        case .server(_, let message), .unauthorized(let message), .network(let message, _), .decoding(let message),
              .needsCode(let message), .needsApproval(let message):
             message
         #if ADMIN
@@ -1112,6 +1143,22 @@ typealias JSONBody = [String: Any]
 @Observable
 final class APIClient {
     static let shared = APIClient()
+
+    /// False only when the request surely never left the phone (no signal, no such host, refused before
+    /// connecting). A timeout or a connection lost part way may have reached the server.
+    nonisolated static func mayHaveBeenSent(_ error: Error) -> Bool {
+        guard let urlError = error as? URLError else { return true }
+        switch urlError.code {
+        case .notConnectedToInternet, .cannotFindHost, .cannotConnectToHost, .dnsLookupFailed,
+             .dataNotAllowed, .internationalRoamingOff, .callIsActive, .secureConnectionFailed,
+             .badURL, .unsupportedURL, .appTransportSecurityRequiresSecureConnection,
+             .serverCertificateUntrusted, .serverCertificateHasBadDate, .serverCertificateNotYetValid,
+             .serverCertificateHasUnknownRoot, .clientCertificateRejected, .clientCertificateRequired:
+            return false
+        default:
+            return true
+        }
+    }
 
     static let host = URL(string: "https://portal.contractorology.co")!
     static let baseURL = URL(string: "https://portal.contractorology.co/api")!
@@ -1240,11 +1287,12 @@ final class APIClient {
         } catch is CancellationError {
             throw CancellationError()
         } catch {
-            throw APIError.network("Can't reach Contractorology right now. Check your connection and try again.")
+            throw APIError.network("Can't reach Contractorology right now. Check your connection and try again.",
+                                   mayHaveReachedServer: Self.mayHaveBeenSent(error))
         }
 
         guard let http = response as? HTTPURLResponse else {
-            throw APIError.network("No response from the server. Try again.")
+            throw APIError.network("No response from the server. Try again.", mayHaveReachedServer: true)
         }
         guard (200..<300).contains(http.statusCode) else {
             let message = (try? decoder.decode(ErrorEnvelope.self, from: data))?.error

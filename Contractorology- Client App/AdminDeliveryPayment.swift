@@ -47,9 +47,10 @@ extension Delivery {
         return waitCharge != nil || [wait?.pickup, wait?.dropoff].contains { $0?.hasTime == true }
     }
 
-    /// Waiting time was recorded but nothing was chosen yet (Add $X or No charge).
+    /// Waiting time that costs something was recorded but nothing was chosen yet (Add $X or No charge).
+    /// A short stop with no suggested charge never holds up sending or charging.
     var waitingUndecided: Bool {
-        showsWaiting && wait?.decided?.value != true && waitCharge == nil
+        showsWaiting && wait?.decided?.value != true && waitCharge == nil && (wait?.suggestedCharge ?? 0) > 0
     }
 
     var isWaitDecided: Bool { wait?.decided?.value == true || waitCharge != nil }
@@ -57,11 +58,14 @@ extension Delivery {
     /// The invoice went out (sent or paid): waiting can't change any more, added charges can't be deleted.
     var invoiceWasSent: Bool { invoice?.statusKind.wasSent ?? false }
 
-    /// Waiting and overnight charges added now go on the card the invoice was paid with.
+    /// The server's rule: waiting and overnight charges added now go on the card right away only when
+    /// `card_for_extras` is true and the invoice is paid.
     var cardTakesExtras: Bool {
-        guard cardForExtras?.value == true, let invoice else { return false }
-        return invoice.paidVia == "card" || cardStatus == "charged"
+        cardForExtras?.value == true && invoice?.statusKind == .paid
     }
+
+    /// The invoice went out but isn't paid: a new charge is added to it and asked for with it.
+    var extrasGoOnInvoice: Bool { invoice?.statusKind == .sent }
 
     var cardName: String { cardLabel?.nilIfBlank ?? "the card on file" }
 }
@@ -130,6 +134,10 @@ struct WaitingCard: View {
                     Text(chargeCard
                          ? "The invoice was paid by card, so this goes on \(delivery.cardName) right away."
                          : "It's added to the invoice and asked for with the pay link.")
+                        .font(.caption)
+                        .foregroundStyle(Brand.secondaryText)
+                } else if delivery.extrasGoOnInvoice {
+                    Text("The invoice was sent but isn't paid, so this is added to the invoice.")
                         .font(.caption)
                         .foregroundStyle(Brand.secondaryText)
                 }
@@ -231,7 +239,7 @@ struct WaitingCard: View {
     private var ruleText: String {
         let free = Int(rates.freeMinutes ?? 30)
         let block = Int(rates.blockMinutes ?? 15)
-        return "First \(free) minutes at each stop are free, then \(Fmt.money(rates.price ?? 15)) per \(block) minutes."
+        return "First \(free) minutes at each stop are free, then \(Fmt.money(rates.price ?? 15)) per \(block) minutes or part of it."
     }
 
     private func decide(charge: Bool) {
@@ -317,10 +325,16 @@ struct AddedChargesRows: View {
 }
 
 /// Overnight hold (nights, and the next day's drop off) or Something else (label and amount).
+///
+/// After a lost connection the fields lock, so Try again sends exactly the same charge with the same
+/// `client_id` (the server never adds it twice). An error answer (400, 409) saved nothing, so the form
+/// unlocks with a new `client_id`.
 struct AddChargeSheet: View {
     let delivery: Delivery
-    /// Sends the charge. Returns true when the server added it.
-    let onSubmit: (AddChargeRequest) async -> Bool
+    /// `rates.overnight` (price per night by load type), when the rates loaded.
+    let overnightRates: RateOvernight?
+    /// Sends the charge.
+    let onSubmit: (AddChargeRequest) async -> AdminDeliveryDetailModel.AddChargeOutcome
 
     private enum Kind: String, CaseIterable, Identifiable {
         case overnight
@@ -339,8 +353,14 @@ struct AddChargeSheet: View {
     @State private var chargeCard = true
     @State private var confirmCard = false
     @State private var isSaving = false
-    /// Made once when the form opens and reused on every retry, so the charge is never added twice.
+    /// Made when the form opens and reused on every retry, so the charge is never added twice. A new one
+    /// is made only after the server refused the charge.
     @State private var clientID = UUID().uuidString.lowercased()
+    /// The charge that may have been saved (no answer came back). While set, the fields are locked and
+    /// Try again sends exactly this.
+    @State private var unconfirmed: AddChargeRequest?
+
+    private var isLocked: Bool { unconfirmed != nil }
 
     private var amount: Double? {
         Double(amountText.trimmed.replacingOccurrences(of: "$", with: "").replacingOccurrences(of: ",", with: ""))
@@ -352,23 +372,70 @@ struct AddChargeSheet: View {
 
     private var cardApplies: Bool { delivery.cardTakesExtras }
 
+    /// The price per night for this delivery's load type.
+    private var pricePerNight: Double? {
+        guard let type = delivery.loadType.flatMap(LoadType.init(rawValue:)) else { return nil }
+        return overnightRates?.price(for: type)
+    }
+
+    private var overnightTotal: Double? { pricePerNight.map { $0 * Double(nights) } }
+
+    /// "2 nights × $75 = $150", or nil when the price isn't known.
+    private var overnightLine: String? {
+        guard let pricePerNight, let overnightTotal else { return nil }
+        return "\(nights) \(nights == 1 ? "night" : "nights") × \(Fmt.money(pricePerNight)) = \(Fmt.money(overnightTotal))"
+    }
+
+    private let redeliveryNote = "The next day drop off is added at its zone price too."
+
     var body: some View {
         NavigationStack {
             Form {
+                if isLocked {
+                    Section {
+                        Label("Couldn't confirm this charge was added. The fields are locked so Try again sends "
+                              + "exactly the same charge, and it's never added twice.",
+                              systemImage: "exclamationmark.triangle.fill")
+                            .font(.subheadline)
+                            .foregroundStyle(Color(hex: 0xC26A00))
+                    }
+                }
+
                 Picker("Charge", selection: $kind) {
                     ForEach(Kind.allCases) { Text($0.label).tag($0) }
                 }
                 .pickerStyle(.segmented)
                 .listRowBackground(Color.clear)
+                .disabled(isLocked)
 
                 if kind == .overnight {
                     Section {
                         Stepper("\(nights) \(nights == 1 ? "night" : "nights")", value: $nights, in: 1...14)
                         Toggle("Bill the next day drop off too", isOn: $redelivery)
                             .tint(Brand.tint)
+                        if let overnightTotal {
+                            LabeledContent("Overnight total") {
+                                Text(Fmt.money(overnightTotal))
+                                    .monospacedDigit()
+                                    .fontWeight(.semibold)
+                            }
+                            .accessibilityIdentifier("overnightTotal")
+                        }
                     } footer: {
-                        Text("Priced from the rate sheet for this load type. Turn on the next day drop off when the site couldn't take the load.")
+                        VStack(alignment: .leading, spacing: 4) {
+                            if let overnightLine {
+                                Text(overnightLine)
+                            } else {
+                                Text("Priced from the rate sheet for this load type.")
+                            }
+                            if redelivery {
+                                Text(redeliveryNote)
+                            } else {
+                                Text("Turn on the next day drop off when the site couldn't take the load.")
+                            }
+                        }
                     }
+                    .disabled(isLocked)
                 } else {
                     Section {
                         TextField("What it's for, like Toll", text: $label)
@@ -376,16 +443,24 @@ struct AddChargeSheet: View {
                         TextField("Amount", text: $amountText)
                             .keyboardType(.decimalPad)
                     }
+                    .disabled(isLocked)
                 }
 
                 if cardApplies {
                     Section {
                         Toggle("Charge \(delivery.cardName) now", isOn: $chargeCard)
                             .tint(Brand.tint)
+                            .disabled(isLocked)
                     } footer: {
                         Text(chargeCard
                              ? "The invoice was paid by card, so this charge goes on \(delivery.cardName) right away."
                              : "It's added to the invoice and asked for with the pay link.")
+                    }
+                } else if delivery.extrasGoOnInvoice {
+                    Section {
+                        Text("The invoice was sent but isn't paid, so this charge is added to the invoice.")
+                            .font(.subheadline)
+                            .foregroundStyle(Brand.secondaryText)
                     }
                 }
             }
@@ -400,8 +475,8 @@ struct AddChargeSheet: View {
                     if isSaving {
                         ProgressView()
                     } else {
-                        Button("Add") {
-                            if cardApplies && chargeCard { confirmCard = true } else { submit() }
+                        Button(isLocked ? "Try Again" : "Add") {
+                            if needsCardConfirm { confirmCard = true } else { submit() }
                         }
                         .fontWeight(.bold)
                         .disabled(!isValid)
@@ -409,20 +484,66 @@ struct AddChargeSheet: View {
                 }
             }
             .onChange(of: kind) { _, newKind in chargeCard = newKind == .overnight }
-            .confirmationDialog("Add this charge?", isPresented: $confirmCard, titleVisibility: .visible) {
+            .confirmationDialog(confirmTitle, isPresented: $confirmCard, titleVisibility: .visible) {
                 Button("Add and Charge Card") { submit() }
                 Button("Cancel", role: .cancel) {}
             } message: {
-                Text(kind == .other
-                     ? "\(Fmt.money(amount ?? 0)) will be charged to \(delivery.cardName) now."
-                     : "The overnight charge will be charged to \(delivery.cardName) now.")
+                Text(confirmMessage)
             }
         }
         .presentationDetents([.medium, .large])
         .interactiveDismissDisabled(isSaving)
     }
 
+    /// A retry asks again when the locked charge goes on the card.
+    private var needsCardConfirm: Bool {
+        unconfirmed.map { $0.chargeCard == true } ?? (cardApplies && chargeCard)
+    }
+
+    private var confirmTitle: String {
+        switch kind {
+        case .other: "Charge \(Fmt.money(amount ?? 0)) to \(delivery.cardName)?"
+        case .overnight:
+            overnightTotal.map { "Charge \(Fmt.money($0)) to \(delivery.cardName)?" } ?? "Add this charge?"
+        }
+    }
+
+    private var confirmMessage: String {
+        switch kind {
+        case .other:
+            return "\(Fmt.money(amount ?? 0)) will be charged to \(delivery.cardName) now."
+        case .overnight:
+            var text = overnightLine.map { "Overnight hold: \($0), charged to \(delivery.cardName) now." }
+                ?? "The overnight charge will be charged to \(delivery.cardName) now."
+            if redelivery { text += " " + redeliveryNote }
+            return text
+        }
+    }
+
     private func submit() {
+        let request = unconfirmed ?? makeRequest()
+        isSaving = true
+        Task {
+            let outcome = await onSubmit(request)
+            isSaving = false
+            switch outcome {
+            case .added:
+                dismiss()
+            case .unconfirmed:
+                // It may be saved: keep exactly this charge and its client_id for Try again.
+                unconfirmed = request
+            case .rejected:
+                // The server answered with an error, so nothing was saved: a fresh charge next time.
+                unconfirmed = nil
+                clientID = UUID().uuidString.lowercased()
+            case .notSent:
+                // Never left the phone. Anything already locked stays locked.
+                break
+            }
+        }
+    }
+
+    private func makeRequest() -> AddChargeRequest {
         var request = AddChargeRequest(type: kind.rawValue, clientId: clientID)
         switch kind {
         case .overnight:
@@ -436,12 +557,7 @@ struct AddChargeSheet: View {
             // Only on the card when asked.
             request.chargeCard = cardApplies && chargeCard
         }
-        isSaving = true
-        Task {
-            let added = await onSubmit(request)
-            isSaving = false
-            if added { dismiss() }
-        }
+        return request
     }
 }
 
@@ -536,7 +652,6 @@ struct DeliveryPaymentView: View {
     let model: AdminDeliveryDetailModel
 
     @Environment(\.dismiss) private var dismiss
-    @State private var invoice: Invoice?
     @State private var loadError: String?
     @State private var flow = InvoiceFlow()
     @State private var confirmCharge = false
@@ -550,6 +665,8 @@ struct DeliveryPaymentView: View {
     @State private var toast: String?
 
     private var delivery: Delivery? { model.delivery }
+    /// The full invoice, kept by the model so it's reloaded with the delivery after every change.
+    private var invoice: Invoice? { model.invoice }
     private var isCancelled: Bool { delivery?.statusKind == .cancelled }
     private var due: Double { invoice?.due ?? delivery?.invoice?.due ?? 0 }
     private var paid: Double { invoice?.paidAmount ?? delivery?.invoice?.paidAmount ?? 0 }
@@ -559,10 +676,19 @@ struct DeliveryPaymentView: View {
 
     private var isPaidInFull: Bool { status == .paid || (paid > 0 && due <= 0) }
 
-    /// A card on file that can be charged now.
+    /// A card on file that can be charged now: one held, saved or declined on a draft or sent invoice, or the
+    /// card already charged for a leftover balance (`card_for_extras`, the invoice sent, something still due).
     private var cardStatus: String? { invoice?.card?.status ?? delivery?.cardStatus }
     private var hasCard: Bool {
-        ["held", "saved", "failed"].contains(cardStatus ?? "") && (status == .draft || status == .sent)
+        if ["held", "saved", "failed"].contains(cardStatus ?? "") && (status == .draft || status == .sent) {
+            return true
+        }
+        return cardStatus == "charged" && delivery?.cardForExtras?.value == true && status == .sent && due > 0
+    }
+    /// Sending the invoice charges the card (a hold or a saved card). Only a draft: the server charges when
+    /// a draft becomes sent, so an invoice already sent is charged with Charge card instead.
+    private var sendingChargesCard: Bool {
+        ["held", "saved"].contains(cardStatus ?? "") && status == .draft && due > 0
     }
     private var cardName: String { invoice?.card?.label?.nilIfBlank ?? delivery?.cardName ?? "the card on file" }
     private var payURL: String? { invoice?.payUrl?.nilIfBlank ?? delivery?.invoice?.payUrl?.nilIfBlank }
@@ -590,17 +716,16 @@ struct DeliveryPaymentView: View {
             .modifier(InvoiceFlowModifier(flow: flow))
             .onAppear {
                 flow.onChanged = { message in
-                    toast = message
+                    if let message { toast = message }
                     Task { await reload() }
                 }
+                flow.onCardCharge = { result in model.lastCardCharge = result }
             }
             .overlay(alignment: .top) { toastView }
             .sheet(isPresented: $showAddCharge) {
                 if let delivery {
-                    AddChargeSheet(delivery: delivery) { request in
-                        let added = await model.addCharge(request)
-                        if added { await reloadInvoice() }
-                        return added
+                    AddChargeSheet(delivery: delivery, overnightRates: model.overnightRates) { request in
+                        await model.addCharge(request)
                     }
                 }
             }
@@ -632,7 +757,7 @@ struct DeliveryPaymentView: View {
             ) { charge in
                 Button("Delete Charge", role: .destructive) {
                     Task {
-                        if await model.deleteCharge(charge) { await reloadInvoice() }
+                        await model.deleteCharge(charge)
                     }
                 }
                 Button("Cancel", role: .cancel) {}
@@ -676,9 +801,7 @@ struct DeliveryPaymentView: View {
                 Section("Waiting time") {
                     WaitingCard(delivery: delivery, rates: model.waitingRates, isBusy: isBusy) { pickup, dropoff, card in
                         Task {
-                            if await model.decideWaiting(pickupMinutes: pickup, dropoffMinutes: dropoff, chargeCard: card) {
-                                await reloadInvoice()
-                            }
+                            await model.decideWaiting(pickupMinutes: pickup, dropoffMinutes: dropoff, chargeCard: card)
                         }
                     }
                 }
@@ -781,7 +904,9 @@ struct DeliveryPaymentView: View {
             Text("\(cardName) · \(Fmt.invoiceMoney(due))")
                 .font(.subheadline)
                 .foregroundStyle(Brand.secondaryText)
-            sendButton(note: "Sending the invoice also charges the card on file.")
+            sendButton(note: sendingChargesCard
+                       ? "Sending the invoice also charges \(cardName) \(Fmt.invoiceMoney(due)). You'll confirm it first."
+                       : nil)
         } else {
             if let payURL {
                 Button {
@@ -879,32 +1004,27 @@ struct DeliveryPaymentView: View {
 
     /// The full invoice (amount due, paid amount, pay link and card).
     private func reloadInvoice() async {
-        guard let id = model.delivery?.invoice?.id else {
+        guard model.delivery?.invoice?.id != nil else {
             if model.delivery != nil { loadError = "This delivery has no invoice yet." }
             return
         }
-        do {
-            invoice = try await APIClient.shared.invoice(id: id)
-            loadError = nil
-        } catch {
+        if let error = await model.reloadInvoice(force: true) {
             // The delivery's own invoice summary is still shown.
             if model.delivery?.invoice == nil { loadError = userMessage(for: error) }
+        } else {
+            loadError = nil
         }
     }
 
+    /// The model reloads the delivery and invoice after it (also when the answer was lost).
     private func chargeCard() {
         guard let invoiceID = model.delivery?.invoice?.id else { return }
-        Task {
-            if await model.chargeCard(invoiceID: invoiceID) { await reloadInvoice() }
-        }
+        Task { await model.chargeCard(invoiceID: invoiceID) }
     }
 
     private func removeFee() {
         Task {
-            if await model.removeCancelFee() {
-                toast = "Charge removed"
-                await reloadInvoice()
-            }
+            if await model.removeCancelFee() { toast = "Charge removed" }
         }
     }
 

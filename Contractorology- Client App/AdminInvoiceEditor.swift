@@ -85,6 +85,8 @@ struct InvoiceEditorForm: View {
     @State private var confirmingVoid = false
     @State private var showDuplicatedNotice = false
     @State private var saveTask: Task<Void, Never>?
+    /// Marks delivery invoices sent online (it can charge the card) and shows the card result.
+    @State private var sendFlow = InvoiceFlow()
     /// The portal's mileage log for the service days, used to fill in each day's miles.
     @State private var mileage: MileageSummary?
     @State private var mileageStatus: MileageLoadStatus = .idle
@@ -238,7 +240,11 @@ struct InvoiceEditorForm: View {
         // Edits save on their own a moment after the last change, and when leaving the screen.
         .onChange(of: draft) { scheduleSave() }
         .onChange(of: store.serverInvoices.first { $0.clientRef == draft.clientRef }?.number) { adoptServerID() }
-        .onAppear { adoptServerID() }
+        .onAppear {
+            adoptServerID()
+            sendFlow.onSaved = { saved in adoptStatus(from: saved) }
+        }
+        .modifier(InvoiceFlowModifier(flow: sendFlow))
         .onDisappear {
             saveTask?.cancel()
             saveNow()
@@ -314,6 +320,15 @@ struct InvoiceEditorForm: View {
 
     private var statusBinding: Binding<InvoiceStatus> {
         Binding(get: { draft.status }, set: { status in
+            // A delivery invoice is marked sent online, never through the outbox: it can charge the card
+            // (confirmed first), and the card result is shown.
+            if status == .sent, draft.status != .sent, let serverID = draft.serverID,
+               let invoice = store.invoice(id: serverID), InvoiceFlow.sendsOnline(invoice) {
+                saveTask?.cancel()
+                saveNow()
+                sendFlow.markSentAsking(invoice, reopening: draft.status == .paid)
+                return
+            }
             draft.status = status
             if status == .paid {
                 if draft.paidAt == nil { draft.paidAt = APIClient.isoString(from: .now) }
@@ -703,6 +718,20 @@ struct InvoiceEditorForm: View {
         if baseline == nil && draft.lines(rate).isEmpty { return }
         store.save(draft, baseline: baseline, rate: rate, clientEmail: currentClient?.billingEmail)
         baseline = draft
+    }
+
+    /// The status the portal answered with after marking sent online (paid when the card went through),
+    /// kept in the baseline too so the next save doesn't send it again.
+    private func adoptStatus(from saved: Invoice) {
+        guard saved.id == draft.serverID, saved.statusKind != .unknown else { return }
+        draft.status = saved.statusKind
+        draft.sentTo = saved.sentTo
+        draft.paidAt = saved.paidAt
+        draft.paidAmount = saved.paidAmount
+        baseline?.status = saved.statusKind
+        baseline?.sentTo = saved.sentTo
+        baseline?.paidAt = saved.paidAt
+        baseline?.paidAmount = saved.paidAmount
     }
 
     /// Once the portal has saved a new invoice, edits go to it by id and the number shows.

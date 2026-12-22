@@ -86,6 +86,8 @@ struct InvoicesView: View {
     /// The search field is active (Find, ⌘F, on the Mac).
     @State private var isSearching = false
     @State private var errorMessage: String?
+    /// Marks delivery invoices sent online (it can charge the card) and shows the card result.
+    @State private var sendFlow = InvoiceFlow()
 
     private var store: InvoiceStore { .shared }
     private var settings: FinanceSettingsStore { .shared }
@@ -247,7 +249,18 @@ struct InvoicesView: View {
         } message: { _ in
             Text("A voided invoice keeps its number so it's never reused, and it no longer counts as income.")
         }
+        .modifier(InvoiceFlowModifier(flow: sendFlow))
         .errorAlert($errorMessage)
+    }
+
+    /// Mark as Sent and Reopen as Sent. Delivery invoices go online, since sending can charge the card
+    /// (confirmed first); others through the outbox as before.
+    private func markSent(_ invoice: Invoice, reopening: Bool = false) {
+        if InvoiceFlow.sendsOnline(invoice) {
+            sendFlow.markSentAsking(invoice, reopening: reopening)
+        } else {
+            store.setStatus(.sent, on: invoice, rate: settings.dayRate)
+        }
     }
 
     private var sectionTitle: String {
@@ -313,12 +326,12 @@ struct InvoicesView: View {
             }
             switch invoice.statusKind {
             case .draft:
-                Button("Mark as Sent", systemImage: "paperplane") { store.setStatus(.sent, on: invoice, rate: settings.dayRate) }
+                Button("Mark as Sent", systemImage: "paperplane") { markSent(invoice) }
             case .sent:
                 Button("Mark as Paid", systemImage: "checkmark.circle") { store.setStatus(.paid, on: invoice, rate: settings.dayRate) }
                 Button("Reopen as Draft", systemImage: "pencil") { store.setStatus(.draft, on: invoice, rate: settings.dayRate) }
             case .paid:
-                Button("Reopen as Sent", systemImage: "arrow.uturn.backward") { store.setStatus(.sent, on: invoice, rate: settings.dayRate) }
+                Button("Reopen as Sent", systemImage: "arrow.uturn.backward") { markSent(invoice, reopening: true) }
             default:
                 EmptyView()
             }
