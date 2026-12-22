@@ -135,7 +135,7 @@ final class FinanceSettingsStore {
             if outbox.replaceAction(last.id, with: isApp ? .appSettings(data) : .invoiceSettings(data)) { return }
         }
         let data = JSONData.encode(body)
-        outbox.enqueue(isApp ? .appSettings(data) : .invoiceSettings(data), deliveryID: nil, deliveryNumber: nil)
+        outbox.enqueue(isApp ? .appSettings(data) : .invoiceSettings(data), deliveryID: nil, deliveryTitle: nil)
     }
 
     private func isAppItem(_ item: OutboxItem) -> Bool { appData(item) != nil }

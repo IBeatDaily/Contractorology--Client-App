@@ -50,6 +50,18 @@ struct AdminDeliveryDetailView: View {
     /// Opens the outbox from the "upload problem" banner.
     @State private var showOutbox = false
 
+    // Step by step
+    /// "You look about X miles away. Mark arrived anyway?"
+    @State private var arrivalPrompt: ArrivalPrompt?
+    @State private var undoArrivalStop: WaitStop?
+    /// True while On my way is getting the tracking link.
+    @State private var isSendingOnMyWay = false
+
+    // Cancel (online only)
+    /// The reason typed in the cancel prompt, kept while the late cancellation charge is asked.
+    @State private var cancelNote = ""
+    @State private var showCancelFee = false
+
     // Photos
     @State private var capture = PhotoCaptureCoordinator()
     @State private var viewerPhotoID: String?
@@ -68,6 +80,15 @@ struct AdminDeliveryDetailView: View {
     private struct SignatureRequest: Identifiable {
         let id = UUID()
         let deliverAfter: Bool
+    }
+
+    /// Arrived outside the radius, with no location, or at a stop with no pin: asks before marking it.
+    private struct ArrivalPrompt: Identifiable {
+        let id = UUID()
+        let stop: WaitStop
+        /// When Arrived was tapped (sent as `at`).
+        let at: Date
+        let message: String
     }
 
     private struct PhoneChoice: Identifiable {
@@ -100,7 +121,7 @@ struct AdminDeliveryDetailView: View {
             }
         }
         .background(Brand.background)
-        .navigationTitle(model.delivery?.numberLabel ?? "Delivery")
+        .navigationTitle(model.delivery?.name ?? "Delivery")
         .navigationBarTitleDisplayMode(.inline)
         .brandNavigationBar()
         .toolbar {
@@ -158,7 +179,7 @@ struct AdminDeliveryDetailView: View {
         .modifier(PhotoCaptureModifier(
             coordinator: capture,
             deliveryID: model.id,
-            deliveryNumber: model.delivery?.number
+            deliveryTitle: model.delivery?.name
         ))
         .fullScreenCover(item: Binding(
             get: { viewerPhotoID.map { PhotoSelection(id: $0) } },
@@ -221,6 +242,13 @@ struct AdminDeliveryDetailView: View {
                 DeliveryHeader(delivery: delivery, client: AppSession.shared.clients.client(id: delivery.companyId))
             }
             .brandRow()
+
+            if delivery.statusKind.isActive {
+                Section {
+                    nextStepCard(delivery)
+                }
+                .brandRow()
+            }
 
             if delivery.statusKind == .delivered || delivery.invoice != nil {
                 Section("Invoice") {
@@ -304,73 +332,85 @@ struct AdminDeliveryDetailView: View {
                 }
             }
         }
-        .safeAreaInset(edge: .bottom, spacing: 0) {
-            primaryActionBar(delivery)
+    }
+
+    // MARK: - Next step
+
+    /// The big next step button and what goes with it (see `DeliveryNextStepCard`).
+    private func nextStepCard(_ delivery: Delivery) -> some View {
+        DeliveryNextStepCard(
+            delivery: delivery,
+            step: DeliveryNextStep.next(for: delivery),
+            dropoffPhotoCount: model.dropoffPhotoCount,
+            isBusy: model.isUpdating || model.isCheckingArrival,
+            isSendingOnMyWay: isSendingOnMyWay,
+            onStep: { perform($0) },
+            onUndoArrival: { undoArrivalStop = $0 },
+            onTakePhotos: { capture.start(defaultKind: .delivery) },
+            onGetSignature: { signatureRequest = SignatureRequest(deliverAfter: false) },
+            onCall: { ExternalLinks.call($0) },
+            onOnMyWay: { onMyWay(delivery) }
+        )
+    }
+
+    private func perform(_ step: DeliveryNextStep) {
+        switch step {
+        case .accept: send(.accepted)
+        case .startDriving: setTracking(true)
+        case .arrived(let stop): arrive(at: stop)
+        case .started(let stop): recordWait(stop, .started, at: .now)
+        case .pickedUp: send(.pickedUp)
+        case .complete: startDeliver(checkPhotos: true, afterDialog: false)
         }
     }
 
-    /// What the big button does: Accept → Start driving → Picked up → Delivered.
-    private enum PrimaryAction {
-        case advance(DeliveryStatus)
-        /// Accepted but not sharing location yet: turn on live tracking.
-        case startDriving
-    }
-
-    private func primaryAction(for delivery: Delivery) -> PrimaryAction? {
-        // Start driving shares the phone's location, so the Mac goes straight to the next status.
-        if delivery.statusKind == .accepted && !delivery.isTracking && !MacApp.isMac {
-            return .startDriving
-        }
-        return delivery.statusKind.next.map { .advance($0) }
-    }
-
-    /// The one big button that moves the job forward.
-    @ViewBuilder
-    private func primaryActionBar(_ delivery: Delivery) -> some View {
-        if let action = primaryAction(for: delivery) {
-            Button {
-                switch action {
-                case .advance(let next): advance(to: next)
-                case .startDriving: setTracking(true)
-                }
-            } label: {
-                if model.isUpdating {
-                    ProgressView().tint(Brand.navy)
-                } else {
-                    switch action {
-                    case .advance(let next):
-                        Label(primaryTitle(for: next), systemImage: primaryIcon(for: next))
-                    case .startDriving:
-                        Label("Start driving", systemImage: "car.fill")
-                    }
-                }
+    /// Arrived: one tap inside `rates.arrival.radius_feet`, otherwise ask first (and always allow it).
+    private func arrive(at stop: WaitStop) {
+        // The real time of the tap, even if the question below takes a while to answer.
+        let tappedAt = Date.now
+        Task {
+            let place = stop == .pickup ? "the pickup" : "the drop off"
+            let message: String
+            switch await model.arrivalCheck(for: stop) {
+            case .inside:
+                recordWait(stop, .arrived, at: tappedAt)
+                return
+            case .far(let miles):
+                message = "You look \(DeliveryNextStepCard.distanceText(miles: miles)) away. Mark arrived anyway?"
+            case .noLocation:
+                message = "Your location isn't available, so the app can't check you're at \(place). Mark arrived anyway?"
+            case .noCoordinates:
+                message = "\(place.prefix(1).uppercased() + place.dropFirst()) has no map pin, so the app can't check "
+                    + "you're there. Mark arrived anyway?"
             }
-            .buttonStyle(LimeButtonStyle())
-            .font(.title3.weight(.bold))
-            .disabled(model.isUpdating)
-            .accessibilityIdentifier("primaryStatusButton")
-            .padding(.horizontal)
-            .padding(.top, 10)
-            .padding(.bottom, 8)
-            .background(.bar)
+            arrivalPrompt = ArrivalPrompt(stop: stop, at: tappedAt, message: message)
         }
     }
 
-    private func primaryTitle(for status: DeliveryStatus) -> String {
-        switch status {
-        case .accepted: "Accept"
-        case .pickedUp: "Picked up"
-        case .delivered: "Delivered"
-        case .new, .cancelled, .unknown: status.label
+    /// Arrived, Loading / Unloading started, or Undo arrival, through the outbox.
+    private func recordWait(_ stop: WaitStop, _ action: WaitAction, at: Date) {
+        Task {
+            switch await model.recordWait(stop, action, at: at) {
+            case .saved:
+                successCount += 1
+            case .queued:
+                successCount += 1
+                toast = "Saved, will upload with signal"
+            case .failed:
+                break
+            }
         }
     }
 
-    private func primaryIcon(for status: DeliveryStatus) -> String {
-        switch status {
-        case .accepted: "hand.thumbsup.fill"
-        case .pickedUp: "shippingbox.fill"
-        case .delivered: "checkmark.circle.fill"
-        case .new, .cancelled, .unknown: "circle"
+    /// Opens Messages to the drop off phone with a short text and the tracking link. Brandon sends it.
+    private func onMyWay(_ delivery: Delivery) {
+        guard let phone = delivery.dropoffPhone?.nilIfBlank else { return }
+        isSendingOnMyWay = true
+        Task {
+            defer { isSendingOnMyWay = false }
+            guard let link = await model.shareLink() else { return }
+            let text = DeliveryNextStepCard.onMyWayText(contact: delivery.dropoffContact, link: link)
+            ExternalLinks.text(phone, body: text)
         }
     }
 
@@ -394,7 +434,7 @@ struct AdminDeliveryDetailView: View {
                 status: invoice.statusKind,
                 lacksPrice: invoice.lacksPrice,
                 isBusy: invoiceFlow.isBusy || model.isUpdating,
-                onSend: { invoiceFlow.send(invoiceID: invoice.id, deliveryNumber: delivery.number) },
+                onSend: { invoiceFlow.send(invoiceID: invoice.id, deliveryTitle: delivery.name) },
                 onPreview: { invoiceFlow.preview(invoiceID: invoice.id) },
                 onSetPrice: { askInvoicePrice(delivery) }
             )
@@ -507,6 +547,13 @@ struct AdminDeliveryDetailView: View {
             } label: {
                 Label("Edit Delivery", systemImage: "pencil")
             }
+            if model.delivery?.statusKind.isActive == true {
+                Button(role: .destructive) {
+                    startCancel(afterDialog: false)
+                } label: {
+                    Label("Cancel Delivery…", systemImage: "xmark.circle")
+                }
+            }
             Divider()
             Button {
                 UIPasteboard.general.string = portalLink
@@ -538,14 +585,6 @@ struct AdminDeliveryDetailView: View {
     }
 
     // MARK: - Status flow
-
-    private func advance(to next: DeliveryStatus) {
-        if next == .delivered {
-            startDeliver(checkPhotos: true, afterDialog: false)
-        } else {
-            send(next)
-        }
-    }
 
     /// Marking delivered: remind about drop off photos, then ask for a signature (when required and
     /// missing) or who received it.
@@ -587,10 +626,36 @@ struct AdminDeliveryDetailView: View {
         case .delivered:
             startDeliver(checkPhotos: true, afterDialog: true)
         case .cancelled:
-            textInput = ""
-            present(afterDialog: true) { showCancelReason = true }
+            startCancel(afterDialog: true)
         default:
             send(status)
+        }
+    }
+
+    // MARK: - Cancel (online only)
+
+    /// Cancel delivery: always confirmed, with an optional reason. Never goes through the outbox.
+    private func startCancel(afterDialog: Bool) {
+        textInput = ""
+        present(afterDialog: afterDialog) { showCancelReason = true }
+    }
+
+    /// After the reason: ask about the late cancellation charge when there is one, otherwise cancel.
+    private func confirmCancel(note: String) {
+        cancelNote = note
+        if model.delivery?.lateCancelFee != nil {
+            present(afterDialog: true) { showCancelFee = true }
+        } else {
+            cancel(chargeFee: false)
+        }
+    }
+
+    private func cancel(chargeFee: Bool) {
+        let note = cancelNote
+        Task {
+            guard await model.cancelDelivery(note: note, chargeFee: chargeFee) else { return }
+            successCount += 1
+            toast = chargeFee ? "Cancelled, charge added to a draft invoice" : "Delivery cancelled"
         }
     }
 
@@ -657,11 +722,10 @@ struct AdminDeliveryDetailView: View {
             defer { isSharing = false }
             guard let url = await model.shareLink(reset: reset) else { return }
             let current = model.delivery ?? delivery
-            let place = current.dropoffName?.nilIfBlank ?? current.dropoffAddress?.nilIfBlank
-            let target = current.numberLabel + (place.map { " to \($0)" } ?? "")
+            let target = current.name
             let text = current.statusKind == .delivered
                 ? "Proof of delivery for \(target):"
-                : "Track delivery \(target) live:"
+                : "Track \(target) live:"
             ShareSheet.present(items: ["\(text) \(url)"]) {}
         }
     }
@@ -767,16 +831,49 @@ struct AdminDeliveryDetailView: View {
                 }
                 Button("Cancel", role: .cancel) {}
             }
-            // Cancel with a reason
+            // Cancel, with an optional reason (needs signal)
             .alert("Cancel this delivery?", isPresented: v.$showCancelReason) {
-                TextField("Reason", text: v.$textInput)
+                TextField("Reason (optional)", text: v.$textInput)
                 Button("Cancel Delivery", role: .destructive) {
-                    v.send(.cancelled, note: v.textInput)
+                    v.confirmCancel(note: v.textInput)
                 }
-                .disabled(v.textInput.trimmed.isEmpty)
                 Button("Keep", role: .cancel) {}
             } message: {
-                Text("The reason is saved in the history.")
+                Text("Needs signal. The reason is saved in the history.")
+            }
+            // Late cancellation charge: asked every time, and never added without a choice
+            .alert("Charge for a late cancellation?", isPresented: v.$showCancelFee) {
+                Button("No charge") { v.cancel(chargeFee: false) }
+                    .keyboardShortcut(.defaultAction)
+                if let fee = v.model.delivery?.lateCancelFee {
+                    Button("Charge \(Fmt.price(fee) ?? "") for a late cancellation") { v.cancel(chargeFee: true) }
+                }
+                Button("Don't Cancel", role: .cancel) {}
+            } message: {
+                Text(v.cancelFeeMessage)
+            }
+            // Arrived outside the radius, with no location, or at a stop with no pin
+            .alert(
+                "Mark arrived?",
+                isPresented: Binding(get: { v.arrivalPrompt != nil }, set: { if !$0 { v.arrivalPrompt = nil } }),
+                presenting: v.arrivalPrompt
+            ) { prompt in
+                Button("Mark Arrived") { v.recordWait(prompt.stop, .arrived, at: prompt.at) }
+                Button("Cancel", role: .cancel) {}
+            } message: { prompt in
+                Text(prompt.message)
+            }
+            // Undo the arrival
+            .confirmationDialog(
+                "Undo arrival at \(v.undoArrivalStop?.label ?? "the stop")?",
+                isPresented: Binding(get: { v.undoArrivalStop != nil }, set: { if !$0 { v.undoArrivalStop = nil } }),
+                titleVisibility: .visible,
+                presenting: v.undoArrivalStop
+            ) { stop in
+                Button("Undo Arrival", role: .destructive) { v.recordWait(stop, .undo, at: .now) }
+                Button("Cancel", role: .cancel) {}
+            } message: { _ in
+                Text("The wait timer for this stop is cleared.")
             }
             // Final price
             .alert("Final price", isPresented: v.$showFinalPrice) {
@@ -825,6 +922,14 @@ struct AdminDeliveryDetailView: View {
             }
             // Errors from actions
             .errorAlert(Binding(get: { v.model.actionError }, set: { v.model.actionError = $0 }))
+    }
+
+    private var cancelFeeMessage: String {
+        var text = "Nothing is charged unless you choose to. Charging makes a draft invoice."
+        if model.delivery?.serverStage == .accepted {
+            text += " Only charge this if the truck had already left for the pickup."
+        }
+        return text
     }
 
     private func saveFinalPrice() {
@@ -900,7 +1005,7 @@ private struct LiveBanner: View {
 
 // MARK: - Sections
 
-/// Number, status, customer (tap for the client), who entered it and when, and key tags.
+/// Name, stage, customer (tap for the client), who entered it and when, and key tags.
 private struct DeliveryHeader: View {
     let delivery: Delivery
     /// The client from the saved list, so the name can open the client's screen.
@@ -909,9 +1014,8 @@ private struct DeliveryHeader: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(alignment: .center) {
-                Text(delivery.numberText)
-                    .font(.largeTitle.weight(.bold))
-                    .monospacedDigit()
+                Text(delivery.name)
+                    .font(.title.weight(.bold))
                     .foregroundStyle(Brand.ink)
                 Spacer()
                 StatusPill(delivery: delivery)
@@ -1323,6 +1427,17 @@ enum ExternalLinks {
     static func call(_ number: String) { open(scheme: "tel", number: number) }
 
     static func text(_ number: String) { open(scheme: "sms", number: number) }
+
+    /// Messages to `number` with `body` typed in, ready to send (Brandon presses Send).
+    static func text(_ number: String, body: String) {
+        let digits = number.filter { $0.isNumber || $0 == "+" }
+        // Everything but letters, digits and a few safe marks is escaped, so `&`, `+` and `?` survive.
+        let allowed = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-._~/:")
+        guard !digits.isEmpty,
+              let encoded = body.addingPercentEncoding(withAllowedCharacters: allowed),
+              let url = URL(string: "sms:\(digits)&body=\(encoded)") else { return }
+        UIApplication.shared.open(url)
+    }
 
     private static func open(scheme: String, number: String) {
         let digits = number.filter { $0.isNumber || $0 == "+" }

@@ -581,13 +581,15 @@ struct DeliverySuccessView: View {
                     .foregroundStyle(Brand.lime)
                     .padding(.top, 40)
                     .accessibilityHidden(true)
-                Text("Delivery \(delivery.numberText) booked")
+                Text("\(delivery.name) booked")
                     .font(.title2.weight(.bold))
                     .multilineTextAlignment(.center)
-                Text(delivery.displayTitle)
-                    .font(.headline)
-                    .foregroundStyle(Brand.secondaryText)
-                    .multilineTextAlignment(.center)
+                if let place = delivery.placeSubtitle {
+                    Text(place)
+                        .font(.headline)
+                        .foregroundStyle(Brand.secondaryText)
+                        .multilineTextAlignment(.center)
+                }
                 if delivery.pricesVisible, let price = delivery.finalPrice ?? delivery.priceEstimate {
                     VStack(spacing: 4) {
                         Text(Fmt.money(price))

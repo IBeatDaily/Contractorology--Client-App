@@ -33,7 +33,7 @@ final class InvoiceFlow {
     struct ResendPrompt: Identifiable {
         let id = UUID()
         let invoice: Invoice
-        let deliveryNumber: Int?
+        let deliveryTitle: String?
         let title: String
     }
 
@@ -43,7 +43,7 @@ final class InvoiceFlow {
         let invoice: Invoice
         let companyID: String
         let clientName: String
-        let deliveryNumber: Int?
+        let deliveryTitle: String?
     }
 
     /// Shown as a spinner over the screen while something downloads.
@@ -79,8 +79,8 @@ final class InvoiceFlow {
 
     // MARK: - Send
 
-    /// Starts sending. `deliveryNumber` is used in the email body; it's looked up when not given.
-    func send(invoiceID: String, deliveryNumber: Int? = nil) {
+    /// Starts sending. `deliveryTitle` is used in the email body; it's looked up when not given.
+    func send(invoiceID: String, deliveryTitle: String? = nil) {
         run("Loading invoice…") { [self] in
             let invoice = try await api.invoice(id: invoiceID)
             guard !invoice.lacksPrice else {
@@ -91,12 +91,12 @@ final class InvoiceFlow {
                 let when = Self.sentDay(invoice.sentAt).map { " on \($0)" } ?? ""
                 resendPrompt = ResendPrompt(
                     invoice: invoice,
-                    deliveryNumber: deliveryNumber,
+                    deliveryTitle: deliveryTitle,
                     title: "Invoice \(invoice.numberLabel) was already sent\(when). Send it again?"
                 )
                 return
             }
-            try await compose(invoice, deliveryNumber: deliveryNumber)
+            try await compose(invoice, deliveryTitle: deliveryTitle)
         }
     }
 
@@ -104,7 +104,7 @@ final class InvoiceFlow {
         run("Getting the PDF…") { [self] in
             // Fetch again so the PDF and total are current.
             let fresh = try await api.invoice(id: prompt.invoice.id)
-            try await compose(fresh, deliveryNumber: prompt.deliveryNumber)
+            try await compose(fresh, deliveryTitle: prompt.deliveryTitle)
         }
     }
 
@@ -116,14 +116,14 @@ final class InvoiceFlow {
         run("Saving email…") { [self] in
             _ = try await AppSession.shared.clients.update(id: prompt.companyID, ["billing_email": email])
             let updated = try await api.updateInvoice(id: prompt.invoice.id, ["bill_to_email": email])
-            try await compose(updated, deliveryNumber: prompt.deliveryNumber)
+            try await compose(updated, deliveryTitle: prompt.deliveryTitle)
         }
     }
 
     /// Opens Mail with no recipient (for sending this one somewhere else without saving an email).
     func sendWithoutEmail(_ prompt: EmailPrompt) {
         run("Getting the PDF…") { [self] in
-            try await compose(prompt.invoice, deliveryNumber: prompt.deliveryNumber, askForEmail: false)
+            try await compose(prompt.invoice, deliveryTitle: prompt.deliveryTitle, askForEmail: false)
         }
     }
 
@@ -157,7 +157,7 @@ final class InvoiceFlow {
 
     // MARK: - Internals
 
-    private func compose(_ invoice: Invoice, deliveryNumber: Int?, askForEmail: Bool = true) async throws {
+    private func compose(_ invoice: Invoice, deliveryTitle: String?, askForEmail: Bool = true) async throws {
         var invoice = invoice
         // No email on the invoice: use the client's, or ask for it once and save it to the client.
         if askForEmail, invoice.billToEmail?.nilIfBlank == nil, let companyID = invoice.companyId {
@@ -170,7 +170,7 @@ final class InvoiceFlow {
                     invoice: invoice,
                     companyID: companyID,
                     clientName: client?.name?.nilIfBlank ?? invoice.billToName?.nilIfBlank ?? "this client",
-                    deliveryNumber: deliveryNumber
+                    deliveryTitle: deliveryTitle
                 )
                 return
             }
@@ -180,10 +180,10 @@ final class InvoiceFlow {
         let pdfURL = try await downloadPDF(invoice)
         let pdf = try Data(contentsOf: pdfURL)
 
-        var number = deliveryNumber
-        if number == nil, let deliveryID = invoice.deliveryId {
+        var title = deliveryTitle
+        if title == nil, let deliveryID = invoice.deliveryId {
             // Only used for the email text.
-            number = try? await api.delivery(id: deliveryID).delivery.number
+            title = try? await api.delivery(id: deliveryID).delivery.name
         }
 
         // The delivery's public photos and signature link (the same link every time). If it can't be
@@ -194,7 +194,7 @@ final class InvoiceFlow {
         }
 
         let subject = "Invoice \(invoice.numberLabel) from Contractorology"
-        let body = Self.emailBody(invoice, deliveryNumber: number, shareURL: shareURL)
+        let body = Self.emailBody(invoice, deliveryTitle: title, shareURL: shareURL)
 
         if MFMailComposeViewController.canSendMail() {
             mailDraft = MailDraft(
@@ -245,13 +245,15 @@ final class InvoiceFlow {
         }
     }
 
-    /// "Hi, attached is invoice 1005 for delivery #1001 on Dec 11, 2026. Total due: $325.00, due by Dec 21, 2026. ..."
+    /// "Hi, attached is invoice 1005 for delivery CTR482913 on Dec 11, 2026. Total due: $325.00, due by Dec 21, 2026. ..."
     /// With `shareURL`, adds "Photos and signature: <url>" before "Thank you".
-    static func emailBody(_ invoice: Invoice, deliveryNumber: Int?, shareURL: String? = nil) -> String {
+    static func emailBody(_ invoice: Invoice, deliveryTitle: String?, shareURL: String? = nil) -> String {
         var about = "attached is invoice \(invoice.numberLabel)"
         let date = Fmt.day(invoice.periodStart ?? invoice.invoiceDate)
-        if let deliveryNumber {
-            about += " for delivery #\(deliveryNumber)"
+        if let deliveryTitle = deliveryTitle?.nilIfBlank {
+            // The server's title ("Delivery CTR482913", "Delivery to Smith job"), mid sentence.
+            let name = deliveryTitle.hasPrefix("Delivery ") ? "delivery " + deliveryTitle.dropFirst(9) : deliveryTitle
+            about += " for \(name)"
             if let date { about += " on \(date)" }
         } else if let date {
             about += " dated \(date)"

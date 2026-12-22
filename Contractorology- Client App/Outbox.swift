@@ -93,6 +93,8 @@ nonisolated enum OutboxAction: Codable, Sendable {
     case status(OutboxStatusAction)
     /// Start driving (`true`) or Stop sharing (`false`).
     case tracking(on: Bool)
+    /// Arrived, Loading / Unloading started, or Undo arrival (`POST /deliveries/{id}/wait`).
+    case wait(OutboxWaitAction)
     case photo(OutboxPhotoAction)
     case signature(OutboxSignatureAction)
     /// `PATCH /deliveries/{id}` with `driver_notes` (nil clears them).
@@ -154,7 +156,10 @@ nonisolated struct OutboxItem: Codable, Identifiable, Sendable {
     let id: UUID
     /// Nil for mileage entries.
     let deliveryID: String?
+    /// Saved by older versions of the app. Never shown.
     let deliveryNumber: Int?
+    /// The delivery's name ("Delivery CTR482913"), for the outbox list. Missing on items saved before it.
+    var deliveryTitle: String? = nil
     /// When the driver made the change. Items are sent oldest first.
     let createdAt: Date
     var action: OutboxAction
@@ -198,6 +203,8 @@ nonisolated struct OutboxItem: Codable, Identifiable, Sendable {
             return status.status == .delivered && status.force ? "Delivered (not signed)" : status.status.label
         case .tracking(let on):
             return on ? "Start driving" : "Stop sharing location"
+        case .wait(let wait):
+            return wait.title
         case .photo(let photo):
             return "\(photo.kind.label) photo"
         case .signature(let signature):
@@ -250,13 +257,13 @@ nonisolated struct OutboxItem: Codable, Identifiable, Sendable {
         }
     }
 
-    /// "#1012", "Mileage" or "Work day".
+    /// "Delivery CTR482913", "Mileage" or "Work day".
     var subject: String {
         if case .invoicePatch(let patch) = action { return patch.label }
         if case .invoiceCreate = action { return "Invoice" }
         if action.isExpense { return "Expense" }
         if action.isSettings { return "Settings" }
-        if let deliveryNumber { return "#\(deliveryNumber)" }
+        if let deliveryTitle, !deliveryTitle.isEmpty { return deliveryTitle }
         if action.isLiveDay { return "Work day" }
         return deliveryID == nil ? "Mileage" : "Delivery"
     }
@@ -379,7 +386,9 @@ final class Outbox {
             case .status(let status):
                 result.applyStatus(status.status, at: status.at, receivedBy: status.receivedBy)
             case .tracking(let on):
-                result.tracking = on
+                result.applyTracking(on)
+            case .wait(let wait):
+                result.applyWait(wait)
             case .signature(let signature):
                 result.hasSignature = true
                 result.receivedBy = signature.signerName
@@ -399,9 +408,9 @@ final class Outbox {
 
     /// Queues a status or tracking change and starts sending. Returns the item's id.
     @discardableResult
-    func enqueue(_ action: OutboxAction, deliveryID: String?, deliveryNumber: Int?, createdAt: Date = .now) -> UUID {
+    func enqueue(_ action: OutboxAction, deliveryID: String?, deliveryTitle: String?, createdAt: Date = .now) -> UUID {
         let item = OutboxItem(
-            id: UUID(), deliveryID: deliveryID, deliveryNumber: deliveryNumber,
+            id: UUID(), deliveryID: deliveryID, deliveryNumber: nil, deliveryTitle: deliveryTitle,
             createdAt: createdAt, action: action
         )
         insert(item)
@@ -412,27 +421,27 @@ final class Outbox {
     @discardableResult
     func enqueuePhoto(
         jpeg: Data, kind: PhotoKind, takenAt: Date, lat: Double?, lng: Double?,
-        deliveryID: String, deliveryNumber: Int?
+        deliveryID: String, deliveryTitle: String?
     ) throws -> UUID {
         let clientID = UUID()
         let fileName = "photo-\(clientID.uuidString).jpg"
         try writeFile(jpeg, named: fileName)
         let action = OutboxPhotoAction(
             clientID: clientID, kind: kind, takenAt: takenAt, lat: lat, lng: lng, fileName: fileName)
-        return enqueue(.photo(action), deliveryID: deliveryID, deliveryNumber: deliveryNumber, createdAt: takenAt)
+        return enqueue(.photo(action), deliveryID: deliveryID, deliveryTitle: deliveryTitle, createdAt: takenAt)
     }
 
     /// Saves the signature PNG to disk first, then queues it. Throws only if the file can't be written.
     @discardableResult
     func enqueueSignature(
         png: Data, signerName: String, signedAt: Date, lat: Double?, lng: Double?,
-        deliveryID: String, deliveryNumber: Int?
+        deliveryID: String, deliveryTitle: String?
     ) throws -> UUID {
         let fileName = "signature-\(UUID().uuidString).png"
         try writeFile(png, named: fileName)
         let action = OutboxSignatureAction(
             signerName: signerName, signedAt: signedAt, lat: lat, lng: lng, fileName: fileName)
-        return enqueue(.signature(action), deliveryID: deliveryID, deliveryNumber: deliveryNumber, createdAt: signedAt)
+        return enqueue(.signature(action), deliveryID: deliveryID, deliveryTitle: deliveryTitle, createdAt: signedAt)
     }
 
     /// Queues a mileage save. Each one carries the whole day, so an older unsent copy of the same day
@@ -442,7 +451,7 @@ final class Outbox {
             guard case .mileage(let queued) = item.action else { return false }
             return queued.clientId == upload.clientId && item.id != sendingID && !item.isBlocked
         }
-        enqueue(.mileage(upload), deliveryID: nil, deliveryNumber: nil)
+        enqueue(.mileage(upload), deliveryID: nil, deliveryTitle: nil)
     }
 
     /// Swaps a waiting item's change for a newer one (for example the latest copy of an invoice that hasn't
@@ -641,6 +650,11 @@ final class Outbox {
         case .tracking(let on):
             let response: DeliveryResponse = try await api.send(
                 .post, "/deliveries/\(deliveryID)/tracking", body: TrackingRequest(on: on))
+            return response.delivery
+
+        case .wait(let wait):
+            let response: DeliveryResponse = try await api.send(
+                .post, "/deliveries/\(deliveryID)/wait", body: wait)
             return response.delivery
 
         case .photo(let photo):

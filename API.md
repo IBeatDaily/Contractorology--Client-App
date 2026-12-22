@@ -146,7 +146,7 @@ See Passwords and people below.
 ### Delivery object
 ```json
 {
-  "id": "uuid", "number": 1001, "status": "new", "status_label": "New",
+  "id": "uuid", "ref": "CTR482913", "title": "Delivery CTR482913", "stage": "new", "number": 1001, "status": "new", "status_label": "New",
   "company_id": "uuid", "company_name": "Winsupply Portland OR Co.",
   "created_by": "uuid", "created_by_name": "Mark Wager",
   "po_number": "PO 5521",
@@ -172,6 +172,8 @@ See Passwords and people below.
 }
 ```
 `share_url` is the public tracking and proof of delivery link, or null until someone makes one (see Share links). `source` is `portal`, `app` or `website` (booked on contractorology.co).
+
+**Show `title` as the delivery's name** ("Delivery CTR482913", or "Delivery to Smith job"). `ref` is the ID alone and is `null` for day rate customers, whose deliveries don't get IDs. `number` is only a background count now: never show it. `stage` and `status_label` say exactly where the job is (see "The job, step by step"). Search (`?q=`) matches `ref`. See also `wait`, `wait_charge`, `attachment_count` and `open_issues` under "Order files, job sites, waiting and problem reports".
 
 All timestamps are ISO 8601 UTC. `requested_date` is a plain `YYYY-MM-DD` date with no time zone. Any text field can be null.
 
@@ -203,7 +205,7 @@ Photo and signature `url` values are paths on the same host and need the same `A
 `load_type` is `bed`, `pipe_rack`, or `trailer`. `miles` is one way driving miles from pickup to drop off. `price_estimate` is calculated by the server from the rate sheet whenever miles, load type, or options change. `final_price` is set by the admin. For day rate customers (`company_billing: "day_rate"`), customers don't receive the price fields at all, but the admin does.
 
 ### GET /rates
-No login needed. Returns `{ "rates": { zones, long_distance, load_types, addons, notes, rate_sheet_url } }` (the same numbers as the rate sheet on contractorology.co).
+No login needed. Returns `{ "rates": { zones, long_distance, load_types, addons, waiting, notes, rate_sheet_url } }` (the same numbers as the rate sheet on contractorology.co).
 
 ### POST /deliveries
 Admin must include `company_id`. Body is any of the delivery text fields plus `signature_required` (bool), `load_type`, `miles`, `miles_source` (`route` or `manual`), `pickup_lat`, `pickup_lng`, `dropoff_lat`, `dropoff_lng`, `rush` (bool), `after_hours` (bool), `extra_stops` (number). `dropoff_address` is required. Returns `201 { "delivery": {...} }`.
@@ -430,7 +432,7 @@ Invoices are never deleted. Use `"status": "void"` instead, so a number is never
   "bill_to_address": "10011 SE Division St, Portland, OR 97266", "bill_to_email": "jessica@ur.com",
   "invoice_date": "2026-12-11", "period_start": "2026-12-11", "period_end": "2026-12-11", "due_date": "2026-12-21",
   "extra_col_label": null,            // "Over 300" on weekly invoices; that column only shows when set
-  "lines": [ { "date": "2026-12-11", "description": "Delivery #1001 (PO 5521): United Rentals SE 101st to Smith Job\nZone 2, Trailer",
+  "lines": [ { "date": "2026-12-11", "description": "Delivery #1001 (PO 5521): United Rentals SE 101st to Smith Job\nZone 4, Trailer",
                "miles": 22.4, "extra": null, "amount": 260 },
              { "date": null, "description": "Rush (pickup within 1 hour)", "miles": null, "extra": null, "amount": 40 } ],
   "subtotal": 300, "credits": 0, "total": 300,
@@ -442,12 +444,15 @@ Invoices are never deleted. Use `"status": "void"` instead, so a number is never
   "source": "portal",                 // portal, invoice_app or import
   "pdf_url": "/api/invoices/uuid/pdf", "filename": "Invoice-1005.pdf",
   "paid_via": null,                   // "square" when paid through the pay link, "card" when charged to a card on file, null otherwise
+  "pay_online": true,                 // the pay link switch for this invoice; false = no pay link on it or its PDF
   "pay_url": null,                    // customer pay link; only set when online payment is LIVE and the invoice can be paid
   "pay_url_test": null,               // the same link while Square is in sandbox mode (for Brandon to try, never for customers)
   "created_at": "...", "updated_at": "..."
 }
 ```
 `GET /invoices` also returns `"online_payments": "off" | "test" | "live"`. Apps can show a Copy pay link button when `pay_url` is set. The invoice PDF already prints the pay link once online payment is live, so emailing the PDF is enough.
+
+**Pay link switch.** Send `"pay_online": true` or `false` with `POST /invoices` or `PATCH /invoices/{id}` to turn the pay link on or off for that one invoice. Leave it out on a new invoice and it follows the client's own `pay_online` setting. Changing the client's setting (`PATCH /admin/companies/{id}`) also changes all their draft and sent invoices, and switching a client to day rate turns it off unless the request includes `pay_online`.
 Dates are plain `YYYY-MM-DD`. Totals are worked out by the server from the lines (negative amounts are credits/discounts). `extra` is a short text column, for example `"+0"` or `"+25"` miles over 300.
 
 ### GET /invoices
@@ -747,3 +752,94 @@ The invoice PDF, the same one Brandon sends (with proof of delivery photos for d
 **Uploads.** Photos, signatures and receipts are checked by their first bytes, not by the type the app says. Photos must be JPEG, PNG, HEIC or WebP, signatures PNG or JPEG, receipts one of those or a PDF. Anything else gets `400`.
 
 **Backups.** Nightly backups and Download everything now are locked with the `BACKUP_KEY` secret (AES-256-GCM). `scripts/restore-from-backup.mjs` asks for the key when it opens one.
+
+## Order files, job sites, waiting and problem reports
+
+### Order attachments
+`GET /deliveries/{id}` now also returns `"attachments": [ { "id", "kind", "kind_label", "filename", "content_type", "bytes", "created_at", "uploaded_by_name", "url" } ]` for customers and the admin. The delivery object has `attachment_count`.
+
+`POST /deliveries/{id}/attachments` (multipart, any login on that company, or admin). Fields: `file` (repeat for several; JPEG, PNG, HEIC, WebP or PDF, 15 MB each, 20 per delivery), `kind` (`pick_ticket`, `purchase_order`, `material_list`, `instructions`, `material_photo`, `other`), `client_id` (a UUID per upload, so a retry is never saved twice). Returns `201 { "attachments": [...] }`, or `200` with `"duplicate": true` for a retry. Customers can add until the delivery is delivered or cancelled (then `409`). To attach while booking: POST `/deliveries` first, then upload to the new id. If an upload fails the delivery is still booked, so say that and offer to retry just the file.
+
+`GET /attachments/{id}` returns the file (send the login; add `?download=1` to save it). `DELETE /attachments/{id}`: customers only while the delivery is `new`; admin any time. Attachments are never on the public share link.
+
+### Saved job sites
+One list per customer, shared by their whole team. `GET /sites` → `{ "sites": [ { "id", "company_id", "name", "address", "lat", "lng", "contact", "phone", "notes", "created_at", "updated_at" } ] }`. `POST /sites` `{ name, address, lat, lng, contact, phone, notes }` → `201 { "site" }`; the same name and address again updates the saved one (`200`, `"updated": true`). `PATCH /sites/{id}`, `DELETE /sites/{id}`. The admin must add `company_id` (`GET /sites?company_id=`, and in the POST body).
+
+### Cargo coverage line (customer app)
+On the New Delivery form, above the submit button, show customers who see prices (not day rate): "Cargo is covered up to $100,000 per load. If yours is worth more, tell Brandon in writing before pickup for a quote on higher coverage." with a link to https://contractorology.co/terms.
+
+### Book again
+No endpoint. Open the New Delivery form filled in from an old delivery. Copy: company (admin), pickup and drop off name, address, contact, phone, lat and lng, `load_type`, `miles`, `miles_source`, `extra_stops`, `items`, `notes`, `signature_required`. Leave empty: date, window, PO, `final_price`, files. Turn off: rush, after hours. Drop notes that start with "Booked on contractorology.co by".
+
+### The job, step by step
+`status` is unchanged. `stage` is the detailed version, worked out by the server: `new` → `accepted` → `to_pickup` → `at_pickup` → `loading` → `to_dropoff` → `at_dropoff` → `unloading` → `delivered` (or `cancelled`).
+
+| Stage | Button | Call |
+|---|---|---|
+| new | Accept | POST status `accepted` |
+| accepted | Start driving to pickup | POST tracking `{ "on": true }` |
+| to_pickup | Arrived at pickup | POST wait `pickup` / `arrived` |
+| at_pickup | Loading started | POST wait `pickup` / `started` |
+| loading | Loaded, head to drop off | POST status `picked_up` |
+| to_dropoff | Arrived at drop off | POST wait `dropoff` / `arrived` |
+| at_dropoff | Unloading started | POST wait `dropoff` / `started` |
+| unloading | Complete delivery | POST status `delivered` |
+
+Day rate customers aren't timed: skip Loading started and Unloading started (at_pickup goes straight to Loaded, at_dropoff to Complete delivery).
+
+**Arrived and the radius.** `rates.arrival.radius_feet` (1000) around `pickup_lat`/`pickup_lng` or `dropoff_lat`/`dropoff_lng`. Inside it, one tap. Outside it, or with no location or no coordinates, ask "You look about X miles away. Mark arrived anyway?" and let it through. The server never refuses, so queued taps always work.
+
+**What the customer gets.** Push when Brandon first starts driving to the pickup, when he arrives at each stop, and at picked up and delivered. Emails only for picked up and delivered. The tracking page shows every step.
+
+### Arrived and waiting time
+Waiting runs from Arrived until loading (or unloading) starts. The rule is `rates.waiting`: `{ "free_minutes": 30, "block_minutes": 15, "price": 15 }`, per stop. Charge = `ceil(max(0, minutes - 30) / 15) * 15`: 30 minutes is $0, 31 is $15, 46 is $30.
+
+Delivery object: `"wait_charge": null` (not decided), `0` (no charge) or dollars, hidden from day rate customers, and
+```json
+"wait": {
+  "pickup":  { "arrived_at": "...", "ended_at": "...", "estimated": false, "minutes": 46, "suggested_charge": 30, "billed_minutes": null },
+  "dropoff": { "arrived_at": null, "ended_at": null, "estimated": false, "minutes": null, "suggested_charge": 0, "billed_minutes": null },
+  "suggested_charge": 30, "decided": false
+}
+```
+Customers only get `arrived_at`, `ended_at` and `billed_minutes`. `estimated: true` means loading started was never tapped, so the minutes run to Picked up or Delivered and include loading time.
+
+`POST /deliveries/{id}/wait` (admin) `{ "stop": "pickup" | "dropoff", "action": "arrived" | "started" | "undo", "at": "ISO time" }` → `{ "delivery" }`. Safe to retry (`"unchanged": true`). `at` follows the 7 day rule, so it can be queued offline. `started` before `arrived` is `409`.
+
+`POST /deliveries/{id}/wait-charge` (admin) `{ "pickup_minutes": 46, "dropoff_minutes": 0 }` → `{ "delivery" }`. **Nothing is billed until this is called.** Both 0 means no charge. It can be changed until the invoice is sent, and a draft invoice is updated right away. If it wasn't decided before the invoice went out it can still be added once (see Added charges). Changing it after that is `409`. Day rate customers: `409`.
+
+### Added charges, balances and the card on file (admin)
+`GET /deliveries/{id}` returns `"charges": [ { "id", "type", "label", "amount" } ]`.
+
+`POST /deliveries/{id}/charges` → `201 { "delivery", "charges", "card_charge" }`:
+- `{ "type": "overnight", "nights": 1, "redelivery": false, "client_id" }`. Price from `rates.overnight` for the load type. `redelivery: true` also bills the next day's drop off at the zone price (the site couldn't take the load).
+- `{ "type": "other", "label": "Toll", "amount": 10, "charge_card": false, "client_id" }`.
+
+`DELETE /charges/{id}` works until the invoice is sent.
+
+**One invoice, only the rest is asked for.** On a draft the invoice is simply rebuilt. If the invoice was already sent or paid, the charge is added to the same invoice. A paid one goes back to `sent` and keeps `paid_amount`. Every invoice (and `delivery.invoice`) has `amount_due`. **Always show and collect `amount_due`, not `total`.** The pay link and the PDF ask only for `amount_due`. `delivery.invoice` also has `paid_amount` and `pay_url`.
+
+**Automatic card charge.** If the invoice was paid by card and `card_for_extras` is true on the delivery (the customer accepted the card terms, and it's within 30 days of delivery), waiting and overnight charges added later are charged to that card right away. Send `"charge_card": false` to stop that. `other` charges only go on the card with `"charge_card": true`. `card_charge` is `null` (not charged, use the pay link) or `{ "status": "succeeded" | "failed" | "processing" | "error", "amount_cents", "error" }`. The customer is emailed when it goes through. `POST /invoices/{id}/charge-card` tries again and never charges more than the balance.
+
+With a hold: approve waiting and added charges before sending the invoice. Sending captures the hold and charges anything above it to the same card as a second charge.
+
+**Card terms.** The card page makes the customer type their name and accept a card authorization. The apps don't need to do anything: keep opening the card page in a browser.
+
+### Cancelling, and the late cancellation charge
+Customers can cancel for free (`POST /deliveries/{id}/status` `{ "status": "cancelled", "note" }`) only while `stage` is `new` or `accepted`. Once the truck is on the way it is `409` with a message to call Brandon. Hide their Cancel button then.
+
+Admin: show **Cancel delivery** while `status` is `new`, `accepted` or `picked_up`, always with a confirm. `late_cancel_fee` on the delivery (admin only) is the price that can be charged (zone price, never more than Zone 3), or `null` when it doesn't apply (day rate, not accepted yet, or no miles). If it isn't null, ask every time: "No charge" (default) or "Charge $85 for a late cancellation". To charge, add `"charge_cancel_fee": true` to the same status call. If `stage` is still `accepted`, add "Only charge this if the truck had already left for the pickup."
+
+Charging makes a **draft** invoice and sets `cancel_fee`. Nothing is charged until the invoice is sent, which uses the hold or the saved card when the customer accepted the card terms, or the pay link otherwise. Show the normal payment screen for a cancelled delivery with a `cancel_fee` above 0, without Set price or Add a charge.
+
+`DELETE /deliveries/{id}/cancel-fee` (admin) → `{ "delivery" }`. Removes the charge while the invoice is a draft: the invoice is voided and any hold is released. `409` once sent. Customers see `cancel_fee` (dollars, `0` or `null`) on their delivery.
+
+### Calling the client or the customer (admin)
+The delivery object has `"client_call": { "name": "Mark", "phone": "503..." }` for the admin only: the person who booked it, or their company's number, or the pickup contact. It's `null` when there's no number. The customer (the person receiving it) is `dropoff_contact` and `dropoff_phone`.
+
+### Damage and shortage reports
+`GET /deliveries/{id}` also returns `"issues": [ { "id", "stage", "stage_label", "reason", "reason_label", "note", "created_at", "resolved_at", "resolution", "photos": [ { "id", "url", ... } ] } ]`, for customers too. `open_issues` on the delivery is the unresolved count.
+
+`POST /deliveries/{id}/issues` (admin, multipart): `stage` (`pickup` or `dropoff`), `reason` (`damaged`, `short`, `wrong_item`, `refused`, `other`), `note` (required for `other`), `file` (photos, repeat), `client_id` (a UUID per report, always send it), `at`. Returns `201 { "issue" }`. The customer's team gets a push (`type: "delivery_issue"`, `delivery_id`; tapping opens the delivery) and the person who booked gets an email. Day rate customers get the push only.
+
+`PATCH /issues/{id}` (admin) `{ "resolved": true, "resolution": "Sent the rest next day" }` → `{ "issue" }`. `{ "resolved": false }` reopens it.

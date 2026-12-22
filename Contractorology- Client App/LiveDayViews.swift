@@ -859,7 +859,7 @@ struct ConfirmMilesSheet: View {
                 let action = MileageConfirmAction(
                     segmentID: trip.clientId ?? trip.id, tripID: trip.id, date: trip.date,
                     miles: LiveDayManager.roundTenth(miles), gpsMiles: trip.gpsMiles ?? 0)
-                Outbox.shared.enqueue(.mileageConfirm(action), deliveryID: nil, deliveryNumber: nil)
+                Outbox.shared.enqueue(.mileageConfirm(action), deliveryID: nil, deliveryTitle: nil)
             }
         }
         onSaved?()

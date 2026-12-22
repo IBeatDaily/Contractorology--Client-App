@@ -107,7 +107,7 @@ struct SignatureCaptureView: View {
             Spacer()
 
             VStack(alignment: .trailing, spacing: 2) {
-                Text(delivery.numberLabel)
+                Text(delivery.name)
                     .font(.headline)
                 if let dropoff = delivery.dropoffName?.nilIfBlank ?? delivery.dropoffAddress?.nilIfBlank {
                     Text(dropoff)
@@ -198,7 +198,7 @@ enum SignatureUploader {
             itemID = try outbox.enqueueSignature(
                 png: png, signerName: signerName, signedAt: signedAt,
                 lat: location?.coordinate.latitude, lng: location?.coordinate.longitude,
-                deliveryID: delivery.id, deliveryNumber: delivery.number
+                deliveryID: delivery.id, deliveryTitle: delivery.name
             )
         } catch {
             throw APIError.server(status: 0, message: "The signature couldn't be saved on this phone: \(error.localizedDescription)")

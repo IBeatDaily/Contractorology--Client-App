@@ -29,7 +29,6 @@ extension Delivery {
     mutating func applyStatus(_ newStatus: DeliveryStatus, at: Date, receivedBy name: String?) {
         guard newStatus != statusKind || name != nil else { return }
         status = newStatus.rawValue
-        statusLabel = newStatus.label
         let time = APIClient.isoString(from: at)
         switch newStatus {
         case .accepted: acceptedAt = acceptedAt ?? time
@@ -45,7 +44,114 @@ extension Delivery {
         case .new, .delivered, .cancelled: tracking = false
         case .accepted, .unknown: break
         }
+        // Only when the server works in stages (an older server sends none, and none is made up here).
+        if serverStage != nil {
+            switch newStatus {
+            case .new: stage = DeliveryStage.new.rawValue
+            case .accepted: stage = (isTracking ? DeliveryStage.toPickup : .accepted).rawValue
+            case .pickedUp: stage = DeliveryStage.toDropoff.rawValue
+            case .delivered: stage = DeliveryStage.delivered.rawValue
+            case .cancelled: stage = DeliveryStage.cancelled.rawValue
+            case .unknown: break
+            }
+        }
+        showQueuedLabel(fallback: newStatus.label)
     }
+
+    /// Start driving (`true`) or Stop sharing (`false`), waiting to upload.
+    mutating func applyTracking(_ on: Bool) {
+        tracking = on
+        guard let current = serverStage else { return }
+        if on && current == .accepted {
+            stage = DeliveryStage.toPickup.rawValue
+            showQueuedLabel(fallback: nil)
+        } else if !on && current == .toPickup {
+            stage = DeliveryStage.accepted.rawValue
+            showQueuedLabel(fallback: nil)
+        }
+    }
+
+    /// Arrived, Loading / Unloading started, or Undo arrival, waiting to upload.
+    mutating func applyWait(_ change: OutboxWaitAction) {
+        var stop = (change.stop == .pickup ? wait?.pickup : wait?.dropoff) ?? DeliveryWaitStop()
+        let time = APIClient.isoString(from: change.at)
+        switch change.action {
+        case .arrived:
+            if stop.arrivedAt?.nilIfBlank == nil { stop.arrivedAt = time }
+            stop.endedAt = nil
+            stage = (change.stop == .pickup ? DeliveryStage.atPickup : .atDropoff).rawValue
+        case .started:
+            if stop.arrivedAt?.nilIfBlank == nil { stop.arrivedAt = time }
+            stop.endedAt = time
+            stage = (change.stop == .pickup ? DeliveryStage.loading : .unloading).rawValue
+        case .undo:
+            stop.arrivedAt = nil
+            stop.endedAt = nil
+            stage = (change.stop == .pickup ? DeliveryStage.toPickup : .toDropoff).rawValue
+        }
+        var updated = wait ?? DeliveryWait()
+        if change.stop == .pickup { updated.pickup = stop } else { updated.dropoff = stop }
+        wait = updated
+        showQueuedLabel(fallback: nil)
+    }
+
+    /// A change waiting to upload has no label from the server yet, so the stage's own is shown.
+    private mutating func showQueuedLabel(fallback: String?) {
+        statusLabel = serverStage?.label ?? fallback ?? statusLabel
+    }
+
+    /// The arrival time at the stop Brandon is at now (`at_pickup` / `at_dropoff`), for the wait timer.
+    var currentArrival: Date? {
+        switch serverStage {
+        case .atPickup?: Fmt.parseISO(wait?.pickup?.arrivedAt)
+        case .atDropoff?: Fmt.parseISO(wait?.dropoff?.arrivedAt)
+        default: nil
+        }
+    }
+}
+
+// MARK: - Arrived and waiting
+
+/// `POST /deliveries/{id}/wait`: which stop.
+nonisolated enum WaitStop: String, Codable, Sendable {
+    case pickup
+    case dropoff
+
+    var label: String { self == .pickup ? "pickup" : "drop off" }
+}
+
+/// `POST /deliveries/{id}/wait`: what happened.
+nonisolated enum WaitAction: String, Codable, Sendable {
+    case arrived
+    case started
+    case undo
+}
+
+/// `POST /deliveries/{id}/wait` body, recorded at the moment of the tap (sent as `at`, so it can be queued
+/// offline). Safe to retry: the server answers `"unchanged": true`.
+nonisolated struct OutboxWaitAction: Codable, Sendable {
+    let stop: WaitStop
+    let action: WaitAction
+    let at: Date
+
+    /// "Arrived at pickup", "Loading started", "Undo arrival at drop off".
+    var title: String {
+        switch action {
+        case .arrived: "Arrived at \(stop.label)"
+        case .started: stop == .pickup ? "Loading started" : "Unloading started"
+        case .undo: "Undo arrival at \(stop.label)"
+        }
+    }
+}
+
+/// `POST /deliveries/{id}/status` with `cancelled`, sent directly (never through the outbox).
+nonisolated struct CancelDeliveryRequest: Encodable, Sendable {
+    let status = DeliveryStatus.cancelled
+    var note: String?
+    var lat: Double?
+    var lng: Double?
+    /// Only `true` when Brandon chose to charge the late cancellation fee. Left out otherwise.
+    var chargeCancelFee: Bool?
 }
 
 // MARK: - Delivery request bodies
@@ -374,8 +480,6 @@ extension Delivery {
     var isDayRate: Bool { companyBilling == "day_rate" }
     /// `final_price` if set, otherwise `price_estimate`.
     var displayPrice: Double? { finalPrice ?? priceEstimate }
-    /// "#1234" without grouping.
-    var numberLabel: String { number.map { "#\($0)" } ?? "Delivery" }
 
     /// The server uses the same signature URL after a redo, so the signing time is added to load the
     /// new image instead of a cached one (the server ignores the query).

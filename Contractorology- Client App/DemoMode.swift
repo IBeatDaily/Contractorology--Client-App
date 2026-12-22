@@ -83,11 +83,16 @@ enum DemoMode {
     private static func delivery(
         id: String, number: Int, status: String, label: String, dropoffName: String, dropoffAddress: String,
         date: String, window: String, po: String?, items: String, loadType: String, loadLabel: String,
-        miles: Double, estimate: Double, tracking: Bool = false,
+        miles: Double, estimate: Double, tracking: Bool = false, stage: String? = nil,
         dropoffLat: Double = 45.4987, dropoffLng: Double = -122.4302
     ) -> [String: Any] {
         [
-            "id": id, "number": number, "status": status, "status_label": label,
+            "id": id, "number": number, "ref": "CTR48\(number)", "title": "Delivery CTR48\(number)",
+            "status": status, "status_label": label, "stage": stage ?? status,
+            "client_call": ["name": "Dana", "phone": "(503) 555-0142"],
+            "late_cancel_fee": status == "new" ? NSNull() : estimate,
+            "wait": ["pickup": ["arrived_at": NSNull(), "ended_at": NSNull()],
+                     "dropoff": ["arrived_at": NSNull(), "ended_at": NSNull()]],
             "company_id": "c1", "company_name": "Cascade Supply Co.",
             "created_by": "u1", "created_by_name": "Dana Ruiz",
             "po_number": po ?? NSNull(),
@@ -110,11 +115,11 @@ enum DemoMode {
     }
 
     private static let deliveries: [[String: Any]] = [
-        delivery(id: "d1", number: 1042, status: "picked_up", label: "Picked up",
+        delivery(id: "d1", number: 1042, status: "picked_up", label: "On the way to drop off",
                  dropoffName: "Riverside Apartments job", dropoffAddress: "1800 SE Main St, Gresham, OR 97030",
                  date: "2026-12-12", window: "Before 10am", po: "PO 7731",
                  items: "20 sticks 2 in PVC, 4 boxes fittings", loadType: "pipe_rack", loadLabel: "Pipe rack",
-                 miles: 17.6, estimate: 190, tracking: true),
+                 miles: 17.6, estimate: 190, tracking: true, stage: "to_dropoff"),
         delivery(id: "d2", number: 1043, status: "accepted", label: "Accepted",
                  dropoffName: "Lake Oswego remodel", dropoffAddress: "455 2nd St, Lake Oswego, OR 97034",
                  date: "2026-12-12", window: "Afternoon", po: "PO 7735",
@@ -138,7 +143,7 @@ enum DemoMode {
     ]
 
     private static let events: [[String: Any]] = [
-        ["id": 1, "type": "created", "message": "Delivery #1042 created by Dana Ruiz", "user_name": "Dana Ruiz",
+        ["id": 1, "type": "created", "message": "Delivery CTR481042 created by Dana Ruiz", "user_name": "Dana Ruiz",
          "created_at": "2026-12-12T15:20:00.000Z"],
         ["id": 2, "type": "accepted", "message": "Accepted", "user_name": "Brandon",
          "created_at": "2026-12-12T15:31:00.000Z"],
@@ -368,6 +373,8 @@ enum DemoMode {
             "after_hours": ["label": "Before 6 AM, after 6 PM, weekend or holiday", "price": 50],
             "extra_stop": ["label": "Extra stop on the same trip", "price": 35],
         ],
+        "waiting": ["free_minutes": 30, "block_minutes": 15, "price": 15],
+        "arrival": ["radius_feet": 1000],
         "notes": [],
         "rate_sheet_url": "https://contractorology.co/Contractorology-Delivery-Rates.pdf",
     ]

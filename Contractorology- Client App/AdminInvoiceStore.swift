@@ -243,7 +243,7 @@ final class InvoiceStore {
                 queuePatch(draft.payload(rate, includeStatus: draft.status != baseline?.status, clientEmail: clientEmail),
                            invoiceID: nil, clientRef: draft.clientRef, label: "New invoice")
             } else {
-                outbox.enqueue(action, deliveryID: nil, deliveryNumber: nil)
+                outbox.enqueue(action, deliveryID: nil, deliveryTitle: nil)
             }
             return InvoiceDraft.localPrefix + draft.clientRef
         }
@@ -305,7 +305,7 @@ final class InvoiceStore {
             if outbox.replaceAction(last.id, with: .invoicePatch(patch)) { return }
         }
         let patch = OutboxInvoicePatch(invoiceID: invoiceID, clientRef: clientRef, body: JSONData.encode(body), label: label)
-        outbox.enqueue(.invoicePatch(patch), deliveryID: nil, deliveryNumber: nil)
+        outbox.enqueue(.invoicePatch(patch), deliveryID: nil, deliveryTitle: nil)
     }
 
     private func createItem(clientRef: String) -> OutboxItem? {
@@ -340,7 +340,7 @@ final class InvoiceStore {
     /// Undo: queues the draft again, as it was.
     func restore(_ deleted: DeletedDraft) {
         for item in deleted.items {
-            Outbox.shared.enqueue(item.action, deliveryID: nil, deliveryNumber: nil, createdAt: item.createdAt)
+            Outbox.shared.enqueue(item.action, deliveryID: nil, deliveryTitle: nil, createdAt: item.createdAt)
         }
     }
 

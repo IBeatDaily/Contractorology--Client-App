@@ -551,7 +551,7 @@ final class PhotoCaptureCoordinator {
     }
 
     /// Saves the staged photos to the outbox with the chosen kind, one item (and one `client_id`) per photo.
-    func confirmUpload(deliveryID: String, deliveryNumber: Int?) {
+    func confirmUpload(deliveryID: String, deliveryTitle: String?) {
         let photos = staged
         let fallbackTime = stagedAt
         let chosenKind = kind
@@ -572,7 +572,7 @@ final class PhotoCaptureCoordinator {
                         lat: location?.coordinate.latitude,
                         lng: location?.coordinate.longitude,
                         deliveryID: deliveryID,
-                        deliveryNumber: deliveryNumber
+                        deliveryTitle: deliveryTitle
                     )
                 }
                 continuation?()
@@ -595,7 +595,7 @@ final class PhotoCaptureCoordinator {
 struct PhotoCaptureModifier: ViewModifier {
     @Bindable var coordinator: PhotoCaptureCoordinator
     let deliveryID: String
-    let deliveryNumber: Int?
+    let deliveryTitle: String?
 
     func body(content: Content) -> some View {
         content
@@ -623,7 +623,7 @@ struct PhotoCaptureModifier: ViewModifier {
             }
             .sheet(isPresented: $coordinator.showKindSheet) {
                 PhotoKindSheet(coordinator: coordinator) {
-                    coordinator.confirmUpload(deliveryID: deliveryID, deliveryNumber: deliveryNumber)
+                    coordinator.confirmUpload(deliveryID: deliveryID, deliveryTitle: deliveryTitle)
                 }
             }
             .overlay {

@@ -200,9 +200,9 @@ final class ExpenseStore {
         // Write the receipt first, so a full disk never leaves an expense queued without it.
         let receiptAction = try receipt.map { try receiptAction($0.data, name: $0.name, target: target) }
         Outbox.shared.enqueue(.expenseCreate(OutboxExpenseCreate(clientRef: clientRef, body: JSONData.encode(body), label: title)),
-                              deliveryID: nil, deliveryNumber: nil)
+                              deliveryID: nil, deliveryTitle: nil)
         if let receiptAction {
-            Outbox.shared.enqueue(receiptAction, deliveryID: nil, deliveryNumber: nil)
+            Outbox.shared.enqueue(receiptAction, deliveryID: nil, deliveryTitle: nil)
         }
     }
 
@@ -234,7 +234,7 @@ final class ExpenseStore {
             queuePatch(changes, target: target)
         }
         if let receiptAction {
-            Outbox.shared.enqueue(receiptAction, deliveryID: nil, deliveryNumber: nil)
+            Outbox.shared.enqueue(receiptAction, deliveryID: nil, deliveryTitle: nil)
         }
     }
 
@@ -264,7 +264,7 @@ final class ExpenseStore {
             }
         }
         outbox.enqueue(.expensePatch(OutboxExpensePatch(target: target, body: JSONData.encode(changes))),
-                       deliveryID: nil, deliveryNumber: nil)
+                       deliveryID: nil, deliveryTitle: nil)
     }
 
     private func receiptAction(_ data: Data, name: String, target: OutboxExpenseTarget) throws -> OutboxAction {
@@ -287,7 +287,7 @@ final class ExpenseStore {
     func delete(_ expense: Expense) -> DeletedExpense {
         let target = target(for: expense)
         recentlyDeleted[expense.id] = expense
-        let itemID = Outbox.shared.enqueue(.expenseDelete(target), deliveryID: nil, deliveryNumber: nil)
+        let itemID = Outbox.shared.enqueue(.expenseDelete(target), deliveryID: nil, deliveryTitle: nil)
         return DeletedExpense(itemID: itemID, target: target, expense: expense)
     }
 
@@ -310,7 +310,7 @@ final class ExpenseStore {
         if target.expenseID == nil, let ref = target.clientRef {
             target.expenseID = recentlyDeleted.values.first { $0.clientRef == ref && !$0.id.hasPrefix(Self.localPrefix) }?.id
         }
-        outbox.enqueue(.expenseRestore(target), deliveryID: nil, deliveryNumber: nil)
+        outbox.enqueue(.expenseRestore(target), deliveryID: nil, deliveryTitle: nil)
     }
 
     // MARK: - From the outbox

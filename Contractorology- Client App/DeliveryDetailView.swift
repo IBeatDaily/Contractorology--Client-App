@@ -34,7 +34,7 @@ struct DeliveryDetailView: View {
             }
         }
         .background(Brand.background)
-        .navigationTitle(delivery.map { "Delivery \($0.numberText)" } ?? "Delivery")
+        .navigationTitle(delivery?.name ?? "Delivery")
         .navigationBarTitleDisplayMode(.inline)
         .brandNavigationBar()
         .toolbar {
@@ -134,15 +134,17 @@ struct DeliveryDetailView: View {
     private func headerSection(_ d: Delivery) -> some View {
         Section {
             VStack(alignment: .leading, spacing: 8) {
-                HStack {
-                    Text(d.numberText)
-                        .font(.title2.weight(.bold).monospacedDigit())
+                HStack(alignment: .firstTextBaseline) {
+                    Text(d.name)
+                        .font(.title2.weight(.bold))
                         .foregroundStyle(Brand.ink)
                     Spacer()
                     StatusPill(delivery: d)
                 }
-                Text(d.displayTitle)
-                    .font(.headline)
+                if let place = d.placeSubtitle {
+                    Text(place)
+                        .font(.headline)
+                }
                 if isAdmin, let company = d.companyName {
                     Label(company, systemImage: "building.2")
                         .font(.subheadline)
@@ -156,6 +158,12 @@ struct DeliveryDetailView: View {
                     // Customers often type "PO 7731" themselves; don't show "PO PO 7731".
                     Label(po.uppercased().hasPrefix("PO") ? po : "PO \(po)", systemImage: "number")
                         .font(.subheadline)
+                }
+                if let fee = d.cancelFee, fee > 0 {
+                    Label("A late cancellation charge of \(Fmt.money(fee)) applies.", systemImage: "exclamationmark.circle")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(Brand.danger)
+                        .accessibilityIdentifier("cancelFeeNotice")
                 }
             }
             .padding(.vertical, 4)
@@ -328,9 +336,8 @@ struct DeliveryDetailView: View {
 
     @ViewBuilder
     private func actionsSection(_ d: Delivery) -> some View {
-        let status = d.statusKind
         Section {
-            customerActions(status: status)
+            customerActions(d)
         }
         .listRowBackground(Color.clear)
         .listRowInsets(EdgeInsets(top: 6, leading: 0, bottom: 6, trailing: 0))
@@ -339,12 +346,12 @@ struct DeliveryDetailView: View {
     }
 
     @ViewBuilder
-    private func customerActions(status: DeliveryStatus) -> some View {
-        if status == .new {
+    private func customerActions(_ d: Delivery) -> some View {
+        if d.statusKind == .new {
             Button("Edit") { showEdit = true }
                 .buttonStyle(PrimaryButtonStyle())
         }
-        if status == .new || status == .accepted {
+        if Self.canCancel(d) {
             Button("Cancel delivery", role: .destructive) { confirmCancel = true }
                 .buttonStyle(PrimaryButtonStyle(fill: Brand.danger, text: .white))
         }
@@ -381,6 +388,13 @@ struct DeliveryDetailView: View {
         }
     }
 
+    /// Customers can cancel for free only while the stage is `new` or `accepted` (the status when an
+    /// older server sends no stage). Once the truck is on the way the server answers 409.
+    static func canCancel(_ d: Delivery) -> Bool {
+        if let stage = d.serverStage { return stage == .new || stage == .accepted }
+        return d.statusKind == .new || d.statusKind == .accepted
+    }
+
     // MARK: Actions
 
     private func load(quiet: Bool = false) async {
@@ -410,7 +424,10 @@ struct DeliveryDetailView: View {
             applyUpdate(updated)
         } catch let error as APIError where error.status == 409 {
             if status == .cancelled && !isAdmin {
+                // The server's own message (the truck is already on the way: call Brandon).
                 cancelBlockedMessage = error.errorDescription
+                // Its stage has moved on, so the Cancel button goes away.
+                await load(quiet: true)
             } else {
                 errorMessage = error.errorDescription
             }

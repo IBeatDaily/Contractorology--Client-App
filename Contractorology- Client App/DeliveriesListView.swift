@@ -147,9 +147,10 @@ struct DeliveryRow: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack(alignment: .firstTextBaseline) {
-                Text(delivery.numberText)
-                    .font(.headline.monospacedDigit())
+                Text(delivery.name)
+                    .font(.headline)
                     .foregroundStyle(Brand.ink)
+                    .lineLimit(2)
                 if showCompany, let company = delivery.companyName {
                     Text(company)
                         .font(.subheadline.weight(.semibold))
@@ -159,9 +160,11 @@ struct DeliveryRow: View {
                 Spacer(minLength: 8)
                 StatusPill(delivery: delivery)
             }
-            Text(delivery.displayTitle)
-                .font(.body)
-                .lineLimit(2)
+            if let place = delivery.placeSubtitle {
+                Text(place)
+                    .font(.body)
+                    .lineLimit(2)
+            }
             HStack(spacing: 12) {
                 if let date = Fmt.day(delivery.requestedDate) {
                     Label(

@@ -573,7 +573,7 @@ struct JobFilterBar: View {
 
 // MARK: - Row
 
-/// One job: number, status, price, company, drop off, date and window, load and miles, and tags
+/// One job: name, stage, price, company, drop off, date and window, load and miles, and tags
 /// (waiting to upload, live location, rush, after hours, signature needed).
 struct JobRow: View {
     let delivery: Delivery
@@ -581,10 +581,10 @@ struct JobRow: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack(alignment: .firstTextBaseline, spacing: 8) {
-                Text(delivery.numberText)
+                Text(delivery.name)
                     .font(.title3.weight(.bold))
-                    .monospacedDigit()
                     .foregroundStyle(Brand.ink)
+                    .lineLimit(2)
                 StatusPill(delivery: delivery)
                 Spacer(minLength: 8)
                 if let price = Fmt.price(delivery.displayPrice) {

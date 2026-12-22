@@ -179,7 +179,7 @@ struct StatusPill: View {
 
     init(delivery: Delivery) {
         status = delivery.statusKind
-        label = delivery.statusLabel
+        label = delivery.stageText
     }
 
     init(status: DeliveryStatus, label: String? = nil) {

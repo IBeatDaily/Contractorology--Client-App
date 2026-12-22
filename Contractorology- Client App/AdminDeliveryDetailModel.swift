@@ -21,12 +21,27 @@ final class AdminDeliveryDetailModel {
         case failed
     }
 
-    /// What happened to an edit (driver notes, final price, tracking).
+    /// What happened to an edit (driver notes, final price, tracking, arrived and waiting).
     enum EditOutcome {
         case saved
         case queued
         case failed
     }
+
+    /// Where the phone is compared with the stop, before Arrived.
+    enum ArrivalCheck {
+        /// Within `rates.arrival.radius_feet`: one tap is enough.
+        case inside
+        /// Farther than the radius (in miles).
+        case far(miles: Double)
+        /// No location (turned off, no fix in time, or the Mac).
+        case noLocation
+        /// The stop has no pin.
+        case noCoordinates
+    }
+
+    /// Used when the rates don't say (or can't be loaded with no signal).
+    static let defaultArrivalRadiusFeet = 1000.0
 
     let id: String
     private(set) var delivery: Delivery?
@@ -35,6 +50,8 @@ final class AdminDeliveryDetailModel {
     private(set) var isLoading = false
     /// True while a change is being sent.
     private(set) var isUpdating = false
+    /// True while the phone's location is being checked for Arrived.
+    private(set) var isCheckingArrival = false
     /// Load failure with nothing to show yet.
     private(set) var loadError: String?
     /// Failure of an action, shown as an alert.
@@ -62,6 +79,15 @@ final class AdminDeliveryDetailModel {
     var hasDropoffPhotos: Bool {
         photos.contains { $0.photoKind == .delivery }
             || outbox.hasPendingPhoto(deliveryID: id, kind: .delivery)
+    }
+
+    /// Drop off photos, counting ones still waiting to upload.
+    var dropoffPhotoCount: Int {
+        photos.count { $0.photoKind == .delivery }
+            + outbox.pendingPhotos(deliveryID: id).count {
+                if case .photo(let photo) = $0.action { return photo.kind == .delivery }
+                return false
+            }
     }
 
     /// Photos the server has (with a URL to load them from).
@@ -141,7 +167,7 @@ final class AdminDeliveryDetailModel {
             force: force,
             at: tappedAt
         )
-        let itemID = outbox.enqueue(.status(action), deliveryID: id, deliveryNumber: delivery?.number, createdAt: tappedAt)
+        let itemID = outbox.enqueue(.status(action), deliveryID: id, deliveryTitle: delivery?.name, createdAt: tappedAt)
 
         switch await outbox.outcome(for: itemID) {
         case .sent(let updated):
@@ -168,6 +194,64 @@ final class AdminDeliveryDetailModel {
         await run(.tracking(on: on))
     }
 
+    /// Arrived, Loading / Unloading started, or Undo arrival, recorded at `at` (the real time of the tap,
+    /// so it can be queued with no signal). The server never refuses Arrived, so queued taps always work.
+    func recordWait(_ stop: WaitStop, _ action: WaitAction, at: Date) async -> EditOutcome {
+        await run(.wait(OutboxWaitAction(stop: stop, action: action, at: at)), createdAt: at)
+    }
+
+    /// Compares the phone's location with the stop, using `rates.arrival.radius_feet`.
+    func arrivalCheck(for stop: WaitStop) async -> ArrivalCheck {
+        isCheckingArrival = true
+        defer { isCheckingArrival = false }
+        let lat = stop == .pickup ? delivery?.pickupLat : delivery?.dropoffLat
+        let lng = stop == .pickup ? delivery?.pickupLng : delivery?.dropoffLng
+        guard let lat, let lng else { return .noCoordinates }
+        guard let here = await location.currentLocation() else { return .noLocation }
+        let meters = here.distance(from: CLLocation(latitude: lat, longitude: lng))
+        let radiusFeet = await arrivalRadiusFeet()
+        if meters * 3.28084 <= radiusFeet { return .inside }
+        return .far(miles: meters / 1609.344)
+    }
+
+    private func arrivalRadiusFeet() async -> Double {
+        let radius = (try? await api.rates())?.arrival?.radiusFeet
+        guard let radius, radius > 0 else { return Self.defaultArrivalRadiusFeet }
+        return radius
+    }
+
+    /// Cancel delivery, sent straight to the server (never through the outbox). `chargeFee` is only true
+    /// when Brandon chose to charge the late cancellation fee. Returns true when the server cancelled it.
+    func cancelDelivery(note: String?, chargeFee: Bool) async -> Bool {
+        guard !isUpdating else { return false }
+        if outbox.hasPending(deliveryID: id) {
+            actionError = "Changes to this delivery are still waiting to upload. Cancel it once they've gone "
+                + "through (see the outbox)."
+            return false
+        }
+        isUpdating = true
+        defer { isUpdating = false }
+        let here = await location.currentLocation(timeout: .seconds(3))
+        let body = CancelDeliveryRequest(
+            note: note?.trimmed.nilIfBlank,
+            lat: here?.coordinate.latitude,
+            lng: here?.coordinate.longitude,
+            chargeCancelFee: chargeFee ? true : nil
+        )
+        do {
+            let response: DeliveryResponse = try await api.send(.post, "/deliveries/\(id)/status", body: body)
+            didChange(outbox.overlay(response.delivery))
+            await load()
+            return true
+        } catch let error as APIError where error.isOffline {
+            actionError = "Cancelling needs signal. Nothing was changed, so try again once you're online."
+            return false
+        } catch {
+            report(error)
+            return false
+        }
+    }
+
     func updateDriverNotes(_ notes: String) async -> EditOutcome {
         await run(.driverNotes(notes.trimmed.nilIfBlank))
     }
@@ -178,12 +262,12 @@ final class AdminDeliveryDetailModel {
     }
 
     /// Queues one change for this delivery and waits briefly for the server.
-    private func run(_ action: OutboxAction) async -> EditOutcome {
+    private func run(_ action: OutboxAction, createdAt: Date = .now) async -> EditOutcome {
         guard !isUpdating else { return .failed }
         isUpdating = true
         defer { isUpdating = false }
 
-        let itemID = outbox.enqueue(action, deliveryID: id, deliveryNumber: delivery?.number)
+        let itemID = outbox.enqueue(action, deliveryID: id, deliveryTitle: delivery?.name, createdAt: createdAt)
         switch await outbox.outcome(for: itemID) {
         case .sent(let updated):
             if let updated { didChange(outbox.overlay(updated)) }

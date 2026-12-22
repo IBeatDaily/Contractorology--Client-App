@@ -453,7 +453,7 @@ final class LiveDayManager {
         state.shareUntil = base.addingTimeInterval(TimeInterval(minutes * 60))
         state.sharingStopped = false
         save()
-        Outbox.shared.enqueue(.liveDayExtend(minutes: minutes), deliveryID: nil, deliveryNumber: nil)
+        Outbox.shared.enqueue(.liveDayExtend(minutes: minutes), deliveryID: nil, deliveryTitle: nil)
         applyTracking()
         // Warn again 30 minutes before the new cutoff.
         scheduleReminder()
@@ -468,7 +468,7 @@ final class LiveDayManager {
         let action = MileageConfirmAction(
             segmentID: segment.id, tripID: state.tripIDs[segment.id],
             date: Fmt.pacificYMD(segment.startedAt), miles: Self.roundTenth(miles), gpsMiles: segment.gpsMiles)
-        Outbox.shared.enqueue(.mileageConfirm(action), deliveryID: nil, deliveryNumber: nil)
+        Outbox.shared.enqueue(.mileageConfirm(action), deliveryID: nil, deliveryTitle: nil)
         state.segments.removeAll { $0.id == segmentID }
         try? FileManager.default.removeItem(at: Self.pointsFile(segmentID))
         save()
@@ -541,7 +541,7 @@ final class LiveDayManager {
         change()
         save()
         applyTracking()
-        let itemID = Outbox.shared.enqueue(action, deliveryID: nil, deliveryNumber: nil, createdAt: at)
+        let itemID = Outbox.shared.enqueue(action, deliveryID: nil, deliveryTitle: nil, createdAt: at)
         guard case .rejected(let error) = await Outbox.shared.outcome(for: itemID) else { return nil }
         Outbox.shared.discard(itemID)
         var restored = before

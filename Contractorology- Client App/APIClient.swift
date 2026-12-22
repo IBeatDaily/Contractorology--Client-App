@@ -96,13 +96,82 @@ nonisolated struct DeliveryInvoiceSummary: Codable, Hashable, Sendable {
     let pdfUrl: String?
 }
 
+/// Where the job is, step by step (`stage` on the delivery). `status` stays the coarse version.
+nonisolated enum DeliveryStage: String, CaseIterable, Sendable {
+    case new
+    case accepted
+    case toPickup = "to_pickup"
+    case atPickup = "at_pickup"
+    case loading
+    case toDropoff = "to_dropoff"
+    case atDropoff = "at_dropoff"
+    case unloading
+    case delivered
+    case cancelled
+
+    /// Only used when the server's `status_label` is missing, or for a change still waiting to upload.
+    var label: String {
+        switch self {
+        case .new: "New"
+        case .accepted: "Accepted"
+        case .toPickup: "On the way to pickup"
+        case .atPickup: "At pickup"
+        case .loading: "Loading"
+        case .toDropoff: "On the way to drop off"
+        case .atDropoff: "At drop off"
+        case .unloading: "Unloading"
+        case .delivered: "Delivered"
+        case .cancelled: "Cancelled"
+        }
+    }
+}
+
+/// One stop's waiting time (`wait.pickup` / `wait.dropoff`). Customers only get the times.
+nonisolated struct DeliveryWaitStop: Codable, Hashable, Sendable {
+    var arrivedAt: String?
+    var endedAt: String?
+    var estimated: FlexBool?
+    var minutes: Double?
+    var suggestedCharge: Double?
+    var billedMinutes: Double?
+}
+
+/// `wait` on the delivery: when Brandon arrived at each stop and when loading or unloading started.
+nonisolated struct DeliveryWait: Codable, Hashable, Sendable {
+    var pickup: DeliveryWaitStop?
+    var dropoff: DeliveryWaitStop?
+    var suggestedCharge: Double?
+    var decided: FlexBool?
+}
+
+/// `client_call` (admin only): who to call about the order. Null when there's no number.
+nonisolated struct DeliveryClientCall: Codable, Hashable, Sendable {
+    let name: String?
+    let phone: String?
+}
+
 nonisolated struct Delivery: Codable, Identifiable, Hashable, Sendable {
     let id: String
+    /// Background count only. Never shown (see `title`).
     let number: Int?
+    /// The ID alone ("CTR482913"). Null for day rate customers, whose deliveries don't get IDs.
+    let ref: String?
+    /// The delivery's name from the server ("Delivery CTR482913", "Delivery to Smith job").
+    let title: String?
     // `var` so the admin build's outbox can show queued status, tracking, signature, driver notes and
     // final price changes right away.
     var status: String?
     var statusLabel: String?
+    /// The detailed step (see `DeliveryStage`). Missing from servers older than the step by step update.
+    var stage: String?
+    var wait: DeliveryWait?
+    /// Late cancellation charge on a cancelled delivery: dollars, `0` or null.
+    let cancelFee: Double?
+    #if ADMIN
+    /// The late cancellation charge that may be added when cancelling, or null when it doesn't apply.
+    var lateCancelFee: Double? = nil
+    var clientCall: DeliveryClientCall? = nil
+    #endif
     let companyId: String?
     let companyName: String?
     let createdBy: String?
@@ -163,7 +232,44 @@ nonisolated struct Delivery: Codable, Identifiable, Hashable, Sendable {
         return dropoffAddress ?? "Delivery"
     }
 
-    var numberText: String { number.map { "#\($0)" } ?? "#—" }
+    /// The delivery's name: the server's `title`, or (from an older server) "Delivery to <drop off>".
+    /// Never built from `number`, and day rate deliveries (no `ref`) never show an ID.
+    var name: String {
+        if let title = Self.filled(title) { return title }
+        if let place = Self.filled(dropoffName) ?? Self.filled(dropoffAddress) { return "Delivery to \(place)" }
+        return "Delivery"
+    }
+
+    /// The text, or nil when it's missing or blank.
+    private static func filled(_ text: String?) -> String? {
+        guard let text, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+        return text
+    }
+
+    /// The drop off line under the name, or nil when the name already says it.
+    var placeSubtitle: String? {
+        let place = displayTitle
+        return name.localizedCaseInsensitiveContains(place) ? nil : place
+    }
+
+    /// The server's stage, or nil when it didn't send one (older server).
+    var serverStage: DeliveryStage? { stage.flatMap(DeliveryStage.init(rawValue:)) }
+
+    /// The stage, worked out from `status` (and tracking) when the server didn't send one.
+    var stageKind: DeliveryStage? {
+        if let serverStage { return serverStage }
+        switch statusKind {
+        case .new: return .new
+        case .accepted: return tracking == true ? .toPickup : .accepted
+        case .pickedUp: return .toDropoff
+        case .delivered: return .delivered
+        case .cancelled: return .cancelled
+        case .unknown: return nil
+        }
+    }
+
+    /// What the status pill says: the server's label (it follows the stage), else the stage's.
+    var stageText: String? { Self.filled(statusLabel) ?? stageKind?.label }
 }
 
 nonisolated struct DeliveryPhoto: Codable, Identifiable, Hashable, Sendable {
@@ -720,10 +826,16 @@ nonisolated struct RateAddons: Codable, Sendable {
     let extraStop: RateAddon?
 }
 
+nonisolated struct RateArrival: Codable, Sendable {
+    let radiusFeet: Double?
+}
+
 nonisolated struct Rates: Codable, Sendable {
     let zones: [RateZone]?
     let longDistance: LongDistance?
     let addons: RateAddons?
+    /// `{ "radius_feet": 1000 }`: how close counts as arrived at a stop.
+    var arrival: RateArrival? = nil
     let notes: [String]?
     let rateSheetUrl: String?
 
