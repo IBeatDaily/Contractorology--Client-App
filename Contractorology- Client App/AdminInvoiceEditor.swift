@@ -91,6 +91,9 @@ struct InvoiceEditorForm: View {
     @State private var mileage: MileageSummary?
     @State private var mileageStatus: MileageLoadStatus = .idle
     @State private var mileageFetchedAt: Date?
+    @State private var showPayLinkCopied = false
+    /// Reloads the invoice once a switched-on pay link reaches the portal (a newer switch cancels it).
+    @State private var payLinkTask: Task<Void, Never>?
 
     init(initial: InvoiceDraft) {
         _draft = State(initialValue: initial)
@@ -248,6 +251,7 @@ struct InvoiceEditorForm: View {
         .onDisappear {
             saveTask?.cancel()
             saveNow()
+            payLinkTask?.cancel()
         }
         .sheet(isPresented: $showClientPicker) {
             ClientPickerSheet(selectedId: draft.companyId) { company in
@@ -265,6 +269,9 @@ struct InvoiceEditorForm: View {
             }
         } message: {
             Text("A voided invoice keeps its number so it's never reused, and it no longer counts as income.")
+        }
+        .alert("Pay link copied", isPresented: $showPayLinkCopied) {
+            Button("OK") {}
         }
         .alert("Invoice duplicated", isPresented: $showDuplicatedNotice) {
             Button("OK") {}
@@ -314,8 +321,72 @@ struct InvoiceEditorForm: View {
                     draft.dueDate = dueDate(after: draft.invoiceDate, days: terms)
                 }
             }
+            // Not disabled when locked: the pay link can still be switched on a sent invoice.
+            if let shown = storeInvoice, draft.status == .draft || draft.status == .sent {
+                VStack(alignment: .leading, spacing: 4) {
+                    Toggle("Show pay link", isOn: payLinkBinding)
+                        .accessibilityIdentifier("payLinkToggle")
+                    Text("Lets the customer pay this invoice online by card.")
+                        .font(.caption)
+                        .foregroundStyle(Brand.secondaryText)
+                }
+                if shown.isPayOnline, let payURL = shown.payUrl?.nilIfBlank {
+                    Button("Copy pay link", systemImage: "link") {
+                        UIPasteboard.general.string = payURL
+                        showPayLinkCopied = true
+                    }
+                    .accessibilityIdentifier("copyPayLinkButton")
+                }
+            }
         }
         .brandRow()
+    }
+
+    // MARK: Pay link
+
+    /// The store's copy of this invoice (with queued changes laid on top), once the portal has it. The pay
+    /// link is read and written here, never on the draft, so autosaving the draft can't overwrite it.
+    /// Invoices still waiting for their number are left out: autosave replaces their queued create.
+    private var storeInvoice: Invoice? {
+        guard let saved = store.serverInvoices.first(where: {
+            $0.clientRef == draft.clientRef || (draft.serverID != nil && $0.id == draft.serverID)
+        }) else { return nil }
+        return store.invoice(id: saved.id) ?? saved
+    }
+
+    /// "Show pay link": saves waiting draft edits first, then queues the change through the outbox (works
+    /// offline). The store shows the new value right away; switching on refreshes once it's sent.
+    private var payLinkBinding: Binding<Bool> {
+        Binding(get: { storeInvoice?.isPayOnline ?? false }, set: { newValue in
+            guard storeInvoice?.isPayOnline != newValue else { return }
+            saveTask?.cancel()
+            saveNow()
+            guard let target = storeInvoice else { return }
+            store.updateFields(["pay_online": newValue], on: target)
+            payLinkTask?.cancel()
+            if newValue {
+                payLinkTask = Task { await refreshAfterPayLinkSent(id: target.id) }
+            }
+        })
+    }
+
+    /// Waits for this invoice's queued changes to reach the portal, then loads it again so `pay_url`
+    /// fills in. Offline it keeps waiting until the outbox sends; it stops if a change is refused.
+    private func refreshAfterPayLinkSent(id: String) async {
+        Outbox.shared.resume()
+        while !Task.isCancelled {
+            guard let current = store.invoice(id: id) else { return }
+            let waiting = store.pendingItems(for: current)
+            if waiting.isEmpty { break }
+            if waiting.contains(where: \.isBlocked) { return }
+            try? await Task.sleep(for: .seconds(1))
+        }
+        guard !Task.isCancelled,
+              let fresh = try? await APIClient.shared.invoice(id: id),
+              !Task.isCancelled,
+              let current = store.invoice(id: id),
+              store.pendingItems(for: current).isEmpty else { return }
+        store.serverSaved(fresh, clientRef: current.clientRef)
     }
 
     private var statusBinding: Binding<InvoiceStatus> {

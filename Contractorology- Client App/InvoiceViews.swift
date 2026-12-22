@@ -335,6 +335,18 @@ struct InvoicesView: View {
             default:
                 EmptyView()
             }
+            if invoice.statusKind == .draft || invoice.statusKind == .sent {
+                // Through the outbox like the preview's switch: shows right away and works offline.
+                Button(invoice.isPayOnline ? "Turn Off Pay Link" : "Turn On Pay Link",
+                       systemImage: invoice.isPayOnline ? "link.badge.minus" : "link.badge.plus") {
+                    store.updateFields(["pay_online": !invoice.isPayOnline], on: invoice)
+                }
+                if let payURL = invoice.payUrl?.nilIfBlank {
+                    Button("Copy Pay Link", systemImage: "link") {
+                        UIPasteboard.general.string = payURL
+                    }
+                }
+            }
             Divider()
             removeButton(invoice)
         }
@@ -594,6 +606,12 @@ struct InvoiceRow: View {
                         Text("Number pending")
                             .font(.headline)
                             .foregroundStyle(Brand.secondaryText)
+                    }
+                    if (invoice.statusKind == .draft || invoice.statusKind == .sent) && invoice.isPayOnline {
+                        Image(systemName: "link")
+                            .font(.caption)
+                            .foregroundStyle(Brand.secondaryText)
+                            .accessibilityLabel("Pay link on")
                     }
                     if invoice.isOverdue {
                         Circle()
