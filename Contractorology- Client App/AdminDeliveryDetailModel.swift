@@ -47,6 +47,17 @@ final class AdminDeliveryDetailModel {
     private(set) var delivery: Delivery?
     private(set) var photos: [DeliveryPhoto] = []
     private(set) var events: [DeliveryEvent] = []
+    /// Added charges (overnight, other).
+    private(set) var charges: [DeliveryCharge] = []
+    /// Order files and problem reports.
+    private(set) var attachments: [DeliveryAttachment] = []
+    private(set) var issues: [DeliveryIssue] = []
+    /// Order files picked here that are uploading or failed (with Retry).
+    let fileQueue = OrderFileQueue()
+    /// The last `card_charge` the server answered with, shown until the screen closes.
+    var lastCardCharge: CardChargeResult?
+    /// `rates.waiting`, for the waiting charge math.
+    private(set) var waitingRates: RateWaiting = .standard
     private(set) var isLoading = false
     /// True while a change is being sent.
     private(set) var isUpdating = false
@@ -105,6 +116,8 @@ final class AdminDeliveryDetailModel {
             show(cached)
         }
 
+        if let waiting = (try? await api.rates())?.waiting { waitingRates = waiting }
+
         do {
             let detail = try await api.delivery(id: id)
             OfflineCache.saveDetail(detail)
@@ -141,6 +154,9 @@ final class AdminDeliveryDetailModel {
         delivery = outbox.overlay(detail.delivery)
         photos = detail.photos ?? []
         events = detail.events ?? []
+        charges = detail.charges ?? detail.delivery.charges ?? []
+        attachments = detail.attachments ?? []
+        issues = detail.issues ?? []
     }
 
     // MARK: - Status
@@ -349,6 +365,114 @@ final class AdminDeliveryDetailModel {
         } catch {
             report(error)
             return nil
+        }
+    }
+
+    // MARK: - Problem reports
+
+    /// Saves the photos to disk and queues the report (one `client_id` for the report, sent on every retry).
+    /// Returns nil when sent or queued, or the error to show.
+    func reportProblem(stage: WaitStop, reason: IssueReason, note: String?, photos: [Data]) async -> String? {
+        guard !isUpdating else { return "Another change is still being sent. Try again in a moment." }
+        let clientID = UUID()
+        var names: [String] = []
+        do {
+            for (index, data) in photos.enumerated() {
+                let name = "issue-\(clientID.uuidString)-\(index).jpg"
+                try outbox.writeFile(data, named: name)
+                names.append(name)
+            }
+        } catch {
+            return "The photos couldn't be saved on this phone: \(error.localizedDescription)"
+        }
+        let action = OutboxIssueAction(clientID: clientID, stage: stage, reason: reason, note: note,
+                                       at: .now, fileNames: names)
+        switch await run(.issue(action)) {
+        case .saved, .queued:
+            return nil
+        case .failed:
+            let message = actionError
+            actionError = nil
+            return message ?? "The report wasn't saved. Try again."
+        }
+    }
+
+    /// `PATCH /issues/{id}`: Mark resolved (with a note) or Reopen. Needs signal.
+    func setIssueResolved(_ issue: DeliveryIssue, resolved: Bool, resolution: String?) async -> Bool {
+        let body = IssueResolveRequest(resolved: resolved, resolution: resolved ? resolution?.trimmed.nilIfBlank : nil)
+        return await online { [self] in
+            let _: EmptyResponse = try await api.send(.patch, "/issues/\(issue.id)", body: body)
+        }
+    }
+
+    // MARK: - Waiting, added charges and the card (online only, never through the outbox)
+
+    /// `POST /deliveries/{id}/wait-charge`. Both 0 means no charge. `chargeCard: false` keeps it off the
+    /// card on file. Returns true when the server saved it.
+    func decideWaiting(pickupMinutes: Int, dropoffMinutes: Int, chargeCard: Bool?) async -> Bool {
+        let body = WaitChargeRequest(pickupMinutes: pickupMinutes, dropoffMinutes: dropoffMinutes, chargeCard: chargeCard)
+        return await online { [self] in
+            let response: DeliveryChangeResponse = try await api.send(.post, "/deliveries/\(id)/wait-charge", body: body)
+            apply(response)
+        }
+    }
+
+    /// `POST /deliveries/{id}/charges`. The request's `client_id` is kept by the caller and sent again on a
+    /// retry, so a charge is never added twice.
+    func addCharge(_ request: AddChargeRequest) async -> Bool {
+        await online { [self] in
+            let response: DeliveryChangeResponse = try await api.send(.post, "/deliveries/\(id)/charges", body: request)
+            apply(response)
+        }
+    }
+
+    /// `DELETE /charges/{id}` (until the invoice is sent).
+    func deleteCharge(_ charge: DeliveryCharge) async -> Bool {
+        await online { [self] in
+            _ = try await api.data("DELETE", "/charges/\(charge.id)")
+            charges.removeAll { $0.id == charge.id }
+        }
+    }
+
+    /// `POST /invoices/{id}/charge-card`: only ever when Brandon taps (never automatically). The server never
+    /// charges more than the balance, so a second tap is safe.
+    func chargeCard(invoiceID: String) async -> Bool {
+        await online { [self] in
+            let response: DeliveryChangeResponse = try await api.send(
+                .post, "/invoices/\(invoiceID)/charge-card", body: EmptyBody())
+            lastCardCharge = response.cardCharge
+        }
+    }
+
+    /// `DELETE /deliveries/{id}/cancel-fee`: voids the draft invoice and releases any hold.
+    func removeCancelFee() async -> Bool {
+        await online { [self] in
+            let response: DeliveryChangeResponse = try await api.send(.delete, "/deliveries/\(id)/cancel-fee")
+            apply(response)
+        }
+    }
+
+    private func apply(_ response: DeliveryChangeResponse) {
+        if let updated = response.delivery { didChange(outbox.overlay(updated)) }
+        if let updated = response.charges { charges = updated }
+        if let cardCharge = response.cardCharge { lastCardCharge = cardCharge }
+    }
+
+    /// Runs one online change with the busy flag, then reloads. Shows the error and returns false on failure.
+    private func online(_ work: @escaping () async throws -> Void) async -> Bool {
+        guard !isUpdating else { return false }
+        isUpdating = true
+        defer { isUpdating = false }
+        do {
+            try await work()
+            await load()
+            return true
+        } catch let error as APIError where error.isOffline {
+            actionError = "This needs signal. Nothing was changed, so try again once you're online."
+            return false
+        } catch {
+            report(error)
+            return false
         }
     }
 

@@ -17,6 +17,10 @@ struct DeliveryDetailView: View {
     @State private var viewerPhotoId: String?
     @State private var showEdit = false
 
+    /// Order files picked here that are uploading or failed (with Retry).
+    @State private var fileQueue = OrderFileQueue()
+    @State private var showBookAgain = false
+
     // Cancel
     @State private var confirmCancel = false
     @State private var cancelBlockedMessage: String?
@@ -57,6 +61,14 @@ struct DeliveryDetailView: View {
         }
         .errorAlert($errorMessage)
         .shareSheet($share)
+        .sheet(isPresented: $showBookAgain) {
+            if let delivery {
+                NavigationStack {
+                    DeliveryFormView(mode: .create, template: delivery)
+                        .appDestinations(isAdmin: isAdmin)
+                }
+            }
+        }
         .sheet(isPresented: $showEdit) {
             if let delivery {
                 NavigationStack {
@@ -98,6 +110,22 @@ struct DeliveryDetailView: View {
     private func content(_ d: Delivery) -> some View {
         List {
             headerSection(d)
+
+            if !(detail?.attachments ?? []).isEmpty || !fileQueue.items.isEmpty || Self.canAddFiles(d) {
+                OrderFilesSection(
+                    deliveryID: d.id,
+                    attachments: detail?.attachments ?? [],
+                    canAdd: Self.canAddFiles(d),
+                    // Customers can delete files only while the delivery is new.
+                    canDelete: d.statusKind == .new,
+                    queue: fileQueue,
+                    onChanged: { await load(quiet: true) }
+                )
+            }
+
+            if !(detail?.issues ?? []).isEmpty {
+                ProblemReportsSection(issues: detail?.issues ?? [])
+            }
 
             if d.tracking == true {
                 Section("Live map") {
@@ -351,6 +379,15 @@ struct DeliveryDetailView: View {
             Button("Edit") { showEdit = true }
                 .buttonStyle(PrimaryButtonStyle())
         }
+        if d.statusKind == .delivered || d.statusKind == .cancelled {
+            Button {
+                showBookAgain = true
+            } label: {
+                Label("Book again", systemImage: "arrow.clockwise")
+            }
+            .buttonStyle(PrimaryButtonStyle())
+            .accessibilityIdentifier("bookAgainButton")
+        }
         if Self.canCancel(d) {
             Button("Cancel delivery", role: .destructive) { confirmCancel = true }
                 .buttonStyle(PrimaryButtonStyle(fill: Brand.danger, text: .white))
@@ -386,6 +423,11 @@ struct DeliveryDetailView: View {
         } label: {
             Label("Share tracking link", systemImage: "square.and.arrow.up")
         }
+    }
+
+    /// Customers can add order files until the delivery is delivered or cancelled.
+    static func canAddFiles(_ d: Delivery) -> Bool {
+        d.statusKind != .delivered && d.statusKind != .cancelled
     }
 
     /// Customers can cancel for free only while the stage is `new` or `accepted` (the status when an

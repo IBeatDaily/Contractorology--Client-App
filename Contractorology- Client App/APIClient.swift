@@ -94,6 +94,11 @@ nonisolated struct DeliveryInvoiceSummary: Codable, Hashable, Sendable {
     let total: Double?
     let needsPrice: Bool?
     let pdfUrl: String?
+    /// What's still owed. Always show and collect this, not `total`. Missing from older servers.
+    var amountDue: Double? = nil
+    var paidAmount: Double? = nil
+    var payUrl: String? = nil
+    var paidVia: String? = nil
 }
 
 /// Where the job is, step by step (`stage` on the delivery). `status` stays the coarse version.
@@ -144,6 +149,85 @@ nonisolated struct DeliveryWait: Codable, Hashable, Sendable {
     var decided: FlexBool?
 }
 
+/// One order file (`attachments` on `GET /deliveries/{id}`). Never on the public share link.
+nonisolated struct DeliveryAttachment: Codable, Identifiable, Hashable, Sendable {
+    let id: String
+    let kind: String?
+    let kindLabel: String?
+    let filename: String?
+    let contentType: String?
+    let bytes: Int?
+    let createdAt: String?
+    let uploadedByName: String?
+    let url: String?
+
+    var isPDF: Bool {
+        contentType?.contains("pdf") == true || filename?.lowercased().hasSuffix(".pdf") == true
+    }
+
+    /// The file's path, from `url` or `GET /attachments/{id}`.
+    var path: String { url.flatMap { $0.isEmpty ? nil : $0 } ?? "/attachments/\(id)" }
+}
+
+/// `kind` of an order file.
+nonisolated enum AttachmentKind: String, CaseIterable, Identifiable, Sendable {
+    case pickTicket = "pick_ticket"
+    case purchaseOrder = "purchase_order"
+    case materialList = "material_list"
+    case instructions
+    case materialPhoto = "material_photo"
+    case other
+
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .pickTicket: "Pick ticket"
+        case .purchaseOrder: "Purchase order"
+        case .materialList: "Material list"
+        case .instructions: "Instructions"
+        case .materialPhoto: "Material photo"
+        case .other: "Other"
+        }
+    }
+}
+
+/// A damage or shortage report (`issues` on `GET /deliveries/{id}`).
+nonisolated struct DeliveryIssue: Codable, Identifiable, Hashable, Sendable {
+    nonisolated struct Photo: Codable, Identifiable, Hashable, Sendable {
+        let id: String
+        let url: String?
+    }
+
+    let id: String
+    let stage: String?
+    let stageLabel: String?
+    let reason: String?
+    let reasonLabel: String?
+    let note: String?
+    let createdAt: String?
+    let resolvedAt: String?
+    let resolution: String?
+    let photos: [Photo]?
+
+    var isResolved: Bool { resolvedAt.map { !$0.isEmpty } ?? false }
+}
+
+/// One saved job site, shared by a customer's whole team (`GET /sites`).
+nonisolated struct JobSite: Codable, Identifiable, Hashable, Sendable {
+    let id: String
+    let companyId: String?
+    let name: String?
+    let address: String?
+    let lat: Double?
+    let lng: Double?
+    let contact: String?
+    let phone: String?
+    let notes: String?
+    let createdAt: String?
+    let updatedAt: String?
+}
+
 /// `client_call` (admin only): who to call about the order. Null when there's no number.
 nonisolated struct DeliveryClientCall: Codable, Hashable, Sendable {
     let name: String?
@@ -167,10 +251,22 @@ nonisolated struct Delivery: Codable, Identifiable, Hashable, Sendable {
     var wait: DeliveryWait?
     /// Late cancellation charge on a cancelled delivery: dollars, `0` or null.
     let cancelFee: Double?
+    /// How many order files and unresolved problem reports it has.
+    var attachmentCount: Int? = nil
+    var openIssues: Int? = nil
     #if ADMIN
     /// The late cancellation charge that may be added when cancelling, or null when it doesn't apply.
     var lateCancelFee: Double? = nil
     var clientCall: DeliveryClientCall? = nil
+    /// Waiting charge: null (not decided), `0` (no charge) or dollars.
+    var waitCharge: Double? = nil
+    /// Added charges (overnight, other), when the server sends them on the delivery.
+    var charges: [DeliveryCharge]? = nil
+    /// Waiting and overnight charges added later go on the card the invoice was paid with.
+    var cardForExtras: FlexBool? = nil
+    /// `saved`, `held`, `charged`, `failed`… (Cards on file), and "Visa ending 1111".
+    var cardStatus: String? = nil
+    var cardLabel: String? = nil
     #endif
     let companyId: String?
     let companyName: String?
@@ -294,7 +390,34 @@ nonisolated struct DeliveryDetail: Codable, Sendable {
     let delivery: Delivery
     let photos: [DeliveryPhoto]?
     let events: [DeliveryEvent]?
+    /// Order files (pick tickets, POs…). Missing from servers older than the order files update.
+    var attachments: [DeliveryAttachment]? = nil
+    /// Damage and shortage reports.
+    var issues: [DeliveryIssue]? = nil
+    #if ADMIN
+    /// Added charges (`GET /deliveries/{id}`).
+    var charges: [DeliveryCharge]? = nil
+    #endif
 }
+
+#if ADMIN
+/// One added charge: `{ "id", "type", "label", "amount" }`. `type` is `overnight`, `other`, …
+nonisolated struct DeliveryCharge: Codable, Hashable, Identifiable, Sendable {
+    let id: String
+    let type: String?
+    let label: String?
+    let amount: Double?
+}
+
+/// `card_charge`: what happened when a card on file was charged. Null means it wasn't charged.
+nonisolated struct CardChargeResult: Codable, Hashable, Sendable {
+    /// `succeeded`, `failed` (declined), `processing`, `error` (couldn't reach Square) or `skipped`.
+    let status: String?
+    let amountCents: Int?
+    let error: String?
+    let reason: String?
+}
+#endif
 
 nonisolated struct TrackPoint: Codable, Hashable, Sendable {
     let lat: Double?
@@ -604,6 +727,8 @@ nonisolated struct Invoice: Codable, Identifiable, Hashable, Sendable {
     var card: InvoiceCard? = nil
     /// Whether the PDF and `pay_url` carry the pay link. Missing (older cached invoices) means on.
     var payOnline: FlexBool? = nil
+    /// What's still owed. Always show and collect this, not `total`. Missing from older servers.
+    var amountDue: Double? = nil
 
     var statusKind: InvoiceStatus { InvoiceStatus(rawValue: status ?? "") ?? .unknown }
     var isPayOnline: Bool { payOnline?.value ?? true }
@@ -830,12 +955,31 @@ nonisolated struct RateArrival: Codable, Sendable {
     let radiusFeet: Double?
 }
 
+nonisolated struct RateWaiting: Codable, Sendable {
+    let freeMinutes: Double?
+    let blockMinutes: Double?
+    let price: Double?
+
+    /// The rate sheet's numbers, used when the rates can't be loaded.
+    static let standard = RateWaiting(freeMinutes: 30, blockMinutes: 15, price: 15)
+
+    /// `ceil(max(0, minutes - free) / block) * price` for one stop: 30 minutes is $0, 31 is $15, 46 is $30.
+    func charge(minutes: Double) -> Double {
+        let free = freeMinutes ?? 30
+        let block = max(1, blockMinutes ?? 15)
+        let price = price ?? 15
+        return (max(0, minutes - free) / block).rounded(.up) * price
+    }
+}
+
 nonisolated struct Rates: Codable, Sendable {
     let zones: [RateZone]?
     let longDistance: LongDistance?
     let addons: RateAddons?
     /// `{ "radius_feet": 1000 }`: how close counts as arrived at a stop.
     var arrival: RateArrival? = nil
+    /// `{ "free_minutes": 30, "block_minutes": 15, "price": 15 }` per stop.
+    var waiting: RateWaiting? = nil
     let notes: [String]?
     let rateSheetUrl: String?
 
@@ -1511,8 +1655,7 @@ final class APIClient {
     #endif
 }
 
-#if ADMIN
-// MARK: - Admin: typed requests (outbox, work day, location, push)
+// MARK: - Typed requests (outbox, work day, location, push, order files, problem reports)
 //
 // The driver features send Encodable bodies (snake_case keys, ISO 8601 dates with milliseconds) and decode
 // replies that contain real `Date`s. These helpers go through the same `data(...)` pipeline as everything
@@ -1722,4 +1865,3 @@ nonisolated enum UploadFileType: Sendable {
         return CGImageDestinationFinalize(destination) ? output as Data : nil
     }
 }
-#endif

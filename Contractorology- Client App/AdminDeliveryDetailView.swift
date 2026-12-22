@@ -62,6 +62,17 @@ struct AdminDeliveryDetailView: View {
     @State private var cancelNote = ""
     @State private var showCancelFee = false
 
+    // Order files, problem reports, book again
+    @State private var showReportProblem = false
+    @State private var resolvingIssue: DeliveryIssue?
+    @State private var showBookAgain = false
+
+    // Payment, waiting and added charges (online only)
+    @State private var showPayment = false
+    @State private var showAddCharge = false
+    @State private var chargeToDelete: DeliveryCharge?
+    @State private var showDecideFirst = false
+
     // Photos
     @State private var capture = PhotoCaptureCoordinator()
     @State private var viewerPhotoID: String?
@@ -107,7 +118,79 @@ struct AdminDeliveryDetailView: View {
     }
 
     var body: some View {
-        withDialogs(mainContent)
+        withDialogs(withDeliveryExtras(mainContent))
+    }
+
+
+    /// Problem reports, Book again, Payment and added charges (kept apart so `mainContent` type-checks quickly).
+    private func withDeliveryExtras<Content: View>(_ content: Content) -> some View {
+        let v = self
+        return content
+        .sheet(isPresented: v.$showReportProblem) {
+            ReportProblemSheet(defaultStage: AdminDeliveryDetailView.problemStage(for: v.model.delivery)) { stage, reason, note, photos in
+                let error = await v.model.reportProblem(stage: stage, reason: reason, note: note, photos: photos)
+                if error == nil {
+                    v.successCount += 1
+                    v.toast = Connectivity.shared.isOnline ? "Problem reported" : "Saved, will upload with signal"
+                }
+                return error
+            }
+        }
+        .sheet(isPresented: v.$showBookAgain) {
+            if let delivery = v.model.delivery {
+                NavigationStack {
+                    DeliveryFormView(mode: .adminCreate, presetCompanyId: delivery.companyId, template: delivery)
+                        .appDestinations(isAdmin: true)
+                }
+            }
+        }
+        .alert(
+            "Mark resolved?",
+            isPresented: Binding(get: { v.resolvingIssue != nil }, set: { if !$0 { v.resolvingIssue = nil } }),
+            presenting: v.resolvingIssue
+        ) { issue in
+            TextField("What was done, e.g. sent the rest next day", text: v.$textInput)
+            Button("Mark Resolved") {
+                let note = v.textInput
+                Task {
+                    if await v.model.setIssueResolved(issue, resolved: true, resolution: note) { v.toast = "Marked resolved" }
+                }
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: { _ in
+            Text("Needs signal. The customer sees the note.")
+        }
+        .sheet(isPresented: v.$showPayment) {
+            DeliveryPaymentView(model: v.model)
+        }
+        .sheet(isPresented: v.$showAddCharge) {
+            if let delivery = v.model.delivery {
+                AddChargeSheet(delivery: delivery) { request in
+                    let added = await v.model.addCharge(request)
+                    if added {
+                        v.successCount += 1
+                        v.toast = "Charge added"
+                    }
+                    return added
+                }
+            }
+        }
+        .confirmationDialog(
+            "Delete \(v.chargeToDelete?.label ?? "this charge")?",
+            isPresented: Binding(get: { v.chargeToDelete != nil }, set: { if !$0 { v.chargeToDelete = nil } }),
+            titleVisibility: .visible,
+            presenting: v.chargeToDelete
+        ) { charge in
+            Button("Delete Charge", role: .destructive) {
+                Task { _ = await v.model.deleteCharge(charge) }
+            }
+            Button("Cancel", role: .cancel) {}
+        }
+        .alert("Decide waiting first", isPresented: v.$showDecideFirst) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text("Waiting time hasn't been decided. Tap Add for waiting or No charge in Waiting time, then send it.")
+        }
     }
 
     private var mainContent: some View {
@@ -250,11 +333,64 @@ struct AdminDeliveryDetailView: View {
                 .brandRow()
             }
 
+            // The admin can add and delete order files at any time.
+            OrderFilesSection(
+                deliveryID: delivery.id,
+                attachments: model.attachments,
+                canAdd: true,
+                canDelete: true,
+                queue: model.fileQueue,
+                onChanged: { await model.load() }
+            )
+
+            ProblemReportsSection(
+                issues: model.issues,
+                pending: Outbox.shared.pendingIssues(deliveryID: delivery.id).map(\.title),
+                onReport: delivery.statusKind == .new ? nil : { showReportProblem = true },
+                onResolve: { issue in
+                    textInput = ""
+                    resolvingIssue = issue
+                },
+                onReopen: { issue in
+                    Task {
+                        if await model.setIssueResolved(issue, resolved: false, resolution: nil) { toast = "Reopened" }
+                    }
+                }
+            )
+
             if delivery.statusKind == .delivered || delivery.invoice != nil {
                 Section("Invoice") {
                     invoiceRows(delivery)
                 }
                 .id(Self.invoiceSectionID)
+                .brandRow()
+            }
+
+            if delivery.showsWaiting {
+                Section("Waiting time") {
+                    WaitingCard(delivery: delivery, rates: model.waitingRates, isBusy: model.isUpdating) { pickup, dropoff, card in
+                        Task {
+                            if await model.decideWaiting(pickupMinutes: pickup, dropoffMinutes: dropoff, chargeCard: card) {
+                                successCount += 1
+                                toast = pickup + dropoff > 0 ? "Waiting added" : "No charge for waiting"
+                            }
+                        }
+                    }
+                }
+                .brandRow()
+            }
+
+            if [.accepted, .pickedUp, .delivered].contains(delivery.statusKind) {
+                Section("Added charges") {
+                    AddedChargesRows(
+                        charges: model.charges,
+                        canDelete: !delivery.invoiceWasSent,
+                        canAdd: true,
+                        isBusy: model.isUpdating,
+                        onAdd: { showAddCharge = true },
+                        onDelete: { chargeToDelete = $0 }
+                    )
+                }
                 .brandRow()
             }
 
@@ -353,6 +489,14 @@ struct AdminDeliveryDetailView: View {
         )
     }
 
+    /// Pickup until the load is picked up, drop off after that.
+    private static func problemStage(for delivery: Delivery?) -> WaitStop {
+        switch delivery?.statusKind {
+        case .pickedUp?, .delivered?: .dropoff
+        default: .pickup
+        }
+    }
+
     private func perform(_ step: DeliveryNextStep) {
         switch step {
         case .accept: send(.accepted)
@@ -429,12 +573,30 @@ struct AdminDeliveryDetailView: View {
         } else if let invoice = delivery.invoice {
             InvoiceSummaryRows(
                 number: invoice.number, status: invoice.statusKind,
-                total: invoice.total, lacksPrice: invoice.lacksPrice)
+                amountDue: invoice.due, paidAmount: invoice.paidAmount, lacksPrice: invoice.lacksPrice)
+            if let result = model.lastCardCharge {
+                CardChargeResultView(result: result, isBusy: model.isUpdating) { showPayment = true }
+            }
+            Button {
+                showPayment = true
+            } label: {
+                Label("Payment", systemImage: "creditcard")
+            }
+            .buttonStyle(LimeButtonStyle())
+            .padding(.vertical, 4)
+            .accessibilityIdentifier("paymentButton")
             InvoiceActionButtons(
                 status: invoice.statusKind,
-                lacksPrice: invoice.lacksPrice,
+                // A cancelled delivery's late cancellation charge never gets Set price.
+                lacksPrice: invoice.lacksPrice && delivery.statusKind != .cancelled,
                 isBusy: invoiceFlow.isBusy || model.isUpdating,
-                onSend: { invoiceFlow.send(invoiceID: invoice.id, deliveryTitle: delivery.name) },
+                onSend: {
+                    if delivery.waitingUndecided {
+                        showDecideFirst = true
+                    } else {
+                        invoiceFlow.send(invoiceID: invoice.id, deliveryTitle: delivery.name)
+                    }
+                },
                 onPreview: { invoiceFlow.preview(invoiceID: invoice.id) },
                 onSetPrice: { askInvoicePrice(delivery) }
             )
@@ -546,6 +708,20 @@ struct AdminDeliveryDetailView: View {
                 showEdit = true
             } label: {
                 Label("Edit Delivery", systemImage: "pencil")
+            }
+            if model.delivery.map({ $0.statusKind != .new }) == true {
+                Button {
+                    showReportProblem = true
+                } label: {
+                    Label("Report a Problem", systemImage: "exclamationmark.bubble")
+                }
+            }
+            if model.delivery?.statusKind == .delivered || model.delivery?.statusKind == .cancelled {
+                Button {
+                    showBookAgain = true
+                } label: {
+                    Label("Book Again", systemImage: "arrow.clockwise")
+                }
             }
             if model.delivery?.statusKind.isActive == true {
                 Button(role: .destructive) {
@@ -666,9 +842,10 @@ struct AdminDeliveryDetailView: View {
             case .success:
                 successCount += 1
                 if status == .delivered, model.delivery?.isDayRate == false {
-                    // Per delivery job: the invoice was just made, so sending it is the next tap.
+                    // Per delivery job: the invoice was just made, so getting paid is the next step.
                     try? await Task.sleep(for: .milliseconds(300))
                     scrollToInvoice += 1
+                    if model.delivery?.invoice != nil { showPayment = true }
                 }
             case .queued:
                 successCount += 1

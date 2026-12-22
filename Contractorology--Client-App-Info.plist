@@ -2,6 +2,10 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
+	<key>NSCameraUsageDescription</key>
+	<string>The camera is used to take photos of pick tickets, purchase orders and materials that you attach to your deliveries.</string>
+	<key>NSPhotoLibraryUsageDescription</key>
+	<string>Your photos are used only when you choose pictures of pick tickets, purchase orders or materials to attach to a delivery.</string>
 	<key>UILaunchScreen</key>
 	<dict>
 		<key>UIColorName</key>

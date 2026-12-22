@@ -258,7 +258,7 @@ final class InvoiceFlow {
         } else if let date {
             about += " dated \(date)"
         }
-        var due = "Total due: \(Fmt.invoiceMoney(invoice.total))"
+        var due = "Amount due: \(Fmt.invoiceMoney(invoice.due))"
         if let dueDate = Fmt.day(invoice.dueDate) { due += ", due by \(dueDate)" }
         let proof = shareURL?.nilIfBlank.map { "Photos and signature: \($0)\n\n" } ?? ""
 
@@ -486,12 +486,13 @@ struct InvoiceStatusBadge: View {
     }
 }
 
-/// "Invoice #1005  [Draft]   $325.00", plus the red "No price yet" note when needed.
-/// Returns separate list rows, so put it directly inside a `Section`.
+/// "Invoice #1005  [Draft]   $325.00 due", what's already paid, and the red "No price yet" note when needed.
+/// Always the amount due, never the total. Returns separate list rows, so put it directly inside a `Section`.
 struct InvoiceSummaryRows: View {
     let number: Int?
     let status: InvoiceStatus
-    let total: Double?
+    let amountDue: Double?
+    var paidAmount: Double? = nil
     let lacksPrice: Bool
 
     var body: some View {
@@ -500,12 +501,21 @@ struct InvoiceSummaryRows: View {
                 .font(.title3.weight(.bold))
             InvoiceStatusBadge(status: status)
             Spacer(minLength: 8)
-            Text(Fmt.invoiceMoney(total))
-                .font(.title3.weight(.semibold))
-                .monospacedDigit()
+            VStack(alignment: .trailing, spacing: 0) {
+                Text(Fmt.invoiceMoney(amountDue))
+                    .font(.title3.weight(.semibold))
+                    .monospacedDigit()
+                Text("due")
+                    .font(.caption)
+                    .foregroundStyle(Brand.secondaryText)
+            }
         }
         .padding(.vertical, 4)
         .accessibilityElement(children: .combine)
+
+        if let paidAmount, paidAmount > 0 {
+            LabeledContent("Already paid", value: Fmt.invoiceMoney(paidAmount))
+        }
 
         if lacksPrice {
             Label("No price yet", systemImage: "exclamationmark.triangle.fill")

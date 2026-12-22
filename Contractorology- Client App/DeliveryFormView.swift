@@ -49,19 +49,23 @@ struct DeliveryFormView: View {
 
     let mode: Mode
     var onSaved: ((Delivery) -> Void)?
+    /// Book again: a past delivery to copy into a new one (see `copy(from:)`).
+    var template: Delivery?
 
     #if ADMIN
     /// Admin only: the customer to pre-pick.
     var presetCompanyId: String?
 
-    init(mode: Mode, presetCompanyId: String? = nil, onSaved: ((Delivery) -> Void)? = nil) {
+    init(mode: Mode, presetCompanyId: String? = nil, template: Delivery? = nil, onSaved: ((Delivery) -> Void)? = nil) {
         self.mode = mode
         self.presetCompanyId = presetCompanyId
+        self.template = template
         self.onSaved = onSaved
     }
     #else
-    init(mode: Mode, onSaved: ((Delivery) -> Void)? = nil) {
+    init(mode: Mode, template: Delivery? = nil, onSaved: ((Delivery) -> Void)? = nil) {
         self.mode = mode
+        self.template = template
         self.onSaved = onSaved
     }
     #endif
@@ -80,6 +84,8 @@ struct DeliveryFormView: View {
     @State private var dropoffContact = ""
     @State private var dropoffPhone = ""
     @State private var requestedDate = Date()
+    /// False when Book again leaves the date empty (it's left out of the booking until set).
+    @State private var hasDate = true
     @State private var requestedWindow = ""
     @State private var items = ""
     @State private var notes = ""
@@ -109,6 +115,15 @@ struct DeliveryFormView: View {
     @State private var created: Delivery?
     @State private var share: ShareItem?
     @State private var sharing = false
+    /// Order files picked on the form; they upload right after the delivery is booked.
+    @State private var fileQueue = OrderFileQueue()
+    @State private var showAddFiles = false
+    /// Saved job sites: pick one for the drop off, or save the current drop off.
+    @State private var showJobSites = false
+    @State private var savingSite = false
+    @State private var siteMessage: String?
+    /// Book again: miles and where they came from, kept while both addresses are unchanged.
+    @State private var copiedMilesSource: String?
 
     private static let windowPicks = ["Before 10am", "Morning", "Afternoon", "Anytime"]
 
@@ -134,6 +149,35 @@ struct DeliveryFormView: View {
 
     private var routeKey: String { "\(pickup.coordinateKey)|\(dropoff.coordinateKey)" }
 
+    private static let termsURL = URL(string: "https://contractorology.co/terms")!
+
+    /// Customer app, booking: only for customers who see prices (not day rate).
+    private var showsCargoCoverage: Bool {
+        #if ADMIN
+        false
+        #else
+        if case .create = mode { return showsPrices }
+        return false
+        #endif
+    }
+
+    /// The admin names the customer with `company_id`; customers use their own list.
+    private var siteCompanyID: String? {
+        #if ADMIN
+        client?.id
+        #else
+        nil
+        #endif
+    }
+
+    private var canUseJobSites: Bool {
+        #if ADMIN
+        !isAdminCreate || client != nil
+        #else
+        true
+        #endif
+    }
+
     private var estimate: Double? {
         rates?.estimate(miles: miles, loadType: loadType, rush: rush, afterHours: afterHours, extraStops: extraStops)
     }
@@ -141,7 +185,7 @@ struct DeliveryFormView: View {
     var body: some View {
         Group {
             if let created {
-                DeliverySuccessView(delivery: created, sharing: sharing, onShare: {
+                DeliverySuccessView(delivery: created, sharing: sharing, fileQueue: fileQueue, onShare: {
                     Task { await shareTracking(created) }
                 }, onBookAnother: {
                     resetForm()
@@ -155,11 +199,11 @@ struct DeliveryFormView: View {
             }
         }
         .background(Brand.background)
-        .navigationTitle(created != nil ? "Booked" : (isEdit ? "Edit delivery" : "New Delivery"))
+        .navigationTitle(created != nil ? "Booked" : (isEdit ? "Edit delivery" : (template != nil ? "Book again" : "New Delivery")))
         .navigationBarTitleDisplayMode(.inline)
         .brandNavigationBar()
         .toolbar {
-            if isEdit || isAdminCreate {
+            if isEdit || isAdminCreate || template != nil {
                 ToolbarItem(placement: .cancellationAction) {
                     Button(created != nil ? "Done" : "Cancel") { dismiss() }
                 }
@@ -169,6 +213,17 @@ struct DeliveryFormView: View {
         .task(id: routeKey) { await updateMiles() }
         .errorAlert($errorMessage)
         .shareSheet($share)
+        .sheet(isPresented: $showAddFiles) {
+            AddFilesSheet { fileQueue.add($0) }
+        }
+        .sheet(isPresented: $showJobSites) {
+            JobSitesSheet(companyID: siteCompanyID) { pick(site: $0) }
+        }
+        .alert("Job site", isPresented: Binding(get: { siteMessage != nil }, set: { if !$0 { siteMessage = nil } })) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text(siteMessage ?? "")
+        }
     }
 
     // MARK: Form
@@ -213,15 +268,55 @@ struct DeliveryFormView: View {
                     .textContentType(.name)
                 TextField("Drop off phone", text: $dropoffPhone)
                     .keyboardType(.phonePad)
+                if !isEdit {
+                    HStack(spacing: 10) {
+                        Button {
+                            showJobSites = true
+                        } label: {
+                            Label("Saved job sites", systemImage: "mappin.and.ellipse")
+                                .frame(maxWidth: .infinity, minHeight: 36)
+                        }
+                        Button {
+                            Task { await saveJobSite() }
+                        } label: {
+                            if savingSite {
+                                ProgressView().frame(maxWidth: .infinity, minHeight: 36)
+                            } else {
+                                Label("Save this job site", systemImage: "square.and.arrow.down")
+                                    .frame(maxWidth: .infinity, minHeight: 36)
+                            }
+                        }
+                        .disabled(dropoff.text.trimmed.isEmpty || savingSite)
+                    }
+                    .buttonStyle(.bordered)
+                    .tint(Brand.tint)
+                    .font(.subheadline.weight(.semibold))
+                    .disabled(!canUseJobSites)
+                }
             } header: {
                 Text("Drop off")
             } footer: {
-                Text("Pick addresses from the suggestions so we can work out the miles.")
+                if !isEdit && !canUseJobSites {
+                    Text("Pick the customer first to use their saved job sites.")
+                } else {
+                    Text("Pick addresses from the suggestions so we can work out the miles.")
+                }
             }
             .brandRow()
 
             Section("When") {
-                DatePicker("Requested date", selection: $requestedDate, displayedComponents: .date)
+                if hasDate {
+                    DatePicker("Requested date", selection: $requestedDate, displayedComponents: .date)
+                } else {
+                    HStack {
+                        Text("Requested date")
+                        Spacer()
+                        Button("Set date") {
+                            requestedDate = Date()
+                            hasDate = true
+                        }
+                    }
+                }
                 TextField("Requested window", text: $requestedWindow)
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 8) {
@@ -289,6 +384,41 @@ struct DeliveryFormView: View {
                     }
                 }
                 .brandRow()
+            }
+
+            if !isEdit {
+                Section {
+                    ForEach(fileQueue.items) { item in
+                        QueuedFileRow(item: item) { fileQueue.setKind($0, for: item.id) }
+                    }
+                    .onDelete { offsets in
+                        offsets.map { fileQueue.items[$0].id }.forEach(fileQueue.remove)
+                    }
+                    Button {
+                        showAddFiles = true
+                    } label: {
+                        Label("Add pick ticket, PO or photos", systemImage: "paperclip")
+                    }
+                } header: {
+                    Text("Order files")
+                } footer: {
+                    Text("Uploaded right after the delivery is booked.")
+                }
+                .brandRow()
+            }
+
+            if showsCargoCoverage {
+                Section {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("Cargo is covered up to $100,000 per load. If yours is worth more, tell Brandon in writing before pickup for a quote on higher coverage.")
+                            .font(.footnote)
+                        Link("Terms", destination: Self.termsURL)
+                            .font(.footnote.weight(.semibold))
+                    }
+                    .foregroundStyle(Brand.secondaryText)
+                    .accessibilityIdentifier("cargoCoverageLine")
+                }
+                .listRowBackground(Color.clear)
             }
 
             Section {
@@ -360,6 +490,7 @@ struct DeliveryFormView: View {
                 fill(from: d)
                 showsPrices = isAdmin || d.pricesVisible
             }
+            if let template, !isEdit { copy(from: template) }
             rates = await loadedRates
             prepared = true
         } catch {
@@ -404,6 +535,41 @@ struct DeliveryFormView: View {
         // Show the saved miles whatever their source, so miles the admin typed in aren't hidden.
         miles = d.miles
         original = (d.pickupAddress ?? "", d.dropoffAddress ?? "", d.miles)
+    }
+
+    /// Book again. Copies pickup and drop off (name, address, contact, phone, pin), load type, miles and
+    /// their source, extra stops, items, notes and signature required. Leaves the date, window and PO empty
+    /// (no files, no final price), turns rush and after hours off, and drops notes lines that start with
+    /// "Booked on contractorology.co by".
+    private func copy(from d: Delivery) {
+        pickupName = d.pickupName ?? ""
+        pickup = AddressValue(text: d.pickupAddress ?? "", latitude: d.pickupLat, longitude: d.pickupLng,
+                              pickedText: d.pickupLat != nil ? d.pickupAddress : nil)
+        pickupContact = d.pickupContact ?? ""
+        pickupPhone = d.pickupPhone ?? ""
+        dropoffName = d.dropoffName ?? ""
+        dropoff = AddressValue(text: d.dropoffAddress ?? "", latitude: d.dropoffLat, longitude: d.dropoffLng,
+                               pickedText: d.dropoffLat != nil ? d.dropoffAddress : nil)
+        dropoffContact = d.dropoffContact ?? ""
+        dropoffPhone = d.dropoffPhone ?? ""
+        loadType = LoadType(rawValue: d.loadType ?? "") ?? .bed
+        extraStops = d.extraStops ?? 0
+        items = d.items ?? ""
+        notes = (d.notes ?? "")
+            .components(separatedBy: "\n")
+            .filter { !$0.trimmed.hasPrefix("Booked on contractorology.co by") }
+            .joined(separator: "\n")
+            .trimmed
+        signatureRequired = d.signatureRequired ?? false
+        poNumber = ""
+        hasDate = false
+        requestedWindow = ""
+        rush = false
+        afterHours = false
+        miles = d.miles
+        copiedMilesSource = d.miles == nil ? nil : (d.milesSource ?? "route")
+        original = (d.pickupAddress ?? "", d.dropoffAddress ?? "", d.miles)
+        fileQueue.clear()
     }
 
     #if DEBUG
@@ -460,7 +626,6 @@ struct DeliveryFormView: View {
             "dropoff_address": dropoff.text.trimmed,
             "dropoff_contact": dropoffContact.trimmed,
             "dropoff_phone": dropoffPhone.trimmed,
-            "requested_date": Fmt.ymd(requestedDate),
             "requested_window": requestedWindow.trimmed,
             "items": items.trimmed,
             "notes": notes.trimmed,
@@ -471,8 +636,16 @@ struct DeliveryFormView: View {
             "extra_stops": extraStops,
         ]
 
+        if hasDate { body["requested_date"] = Fmt.ymd(requestedDate) }
+
         let addressesChanged = original.map { $0.pickup != pickup.text || $0.dropoff != dropoff.text } ?? true
-        if isEdit && !addressesChanged && original?.miles != nil {
+        if !isEdit, !addressesChanged, let source = copiedMilesSource, let copied = original?.miles {
+            // Book again with the same addresses: the old delivery's miles and where they came from.
+            body["miles"] = copied
+            body["miles_source"] = source
+            if let lat = pickup.latitude, let lng = pickup.longitude { body["pickup_lat"] = lat; body["pickup_lng"] = lng }
+            if let lat = dropoff.latitude, let lng = dropoff.longitude { body["dropoff_lat"] = lat; body["dropoff_lng"] = lng }
+        } else if isEdit && !addressesChanged && original?.miles != nil {
             // Same addresses and the delivery already has miles (route or typed in by the admin):
             // leave them alone rather than replacing them with a fresh route.
         } else if let miles,
@@ -530,6 +703,33 @@ struct DeliveryFormView: View {
         }
         created = delivery
         onSaved?(delivery)
+        // The delivery is booked whatever happens to the files; failed ones can be retried one by one.
+        await fileQueue.uploadAll(deliveryID: delivery.id)
+    }
+
+    /// Fills the drop off from a saved job site.
+    private func pick(site: JobSite) {
+        dropoffName = site.name ?? ""
+        dropoff = AddressValue(text: site.address ?? "", latitude: site.lat, longitude: site.lng,
+                               pickedText: site.lat != nil ? site.address : nil)
+        dropoffContact = site.contact ?? ""
+        dropoffPhone = site.phone ?? ""
+    }
+
+    /// `POST /sites` with the current drop off (the same name and address updates the saved one).
+    private func saveJobSite() async {
+        savingSite = true
+        defer { savingSite = false }
+        let body = JobSiteBody(
+            name: dropoffName.trimmed.nilIfBlank ?? dropoff.text.trimmed, address: dropoff.text.trimmed,
+            lat: dropoff.latitude, lng: dropoff.longitude,
+            contact: dropoffContact.trimmed, phone: dropoffPhone.trimmed, notes: "", companyId: siteCompanyID)
+        do {
+            let result = try await JobSitesAPI.save(body)
+            siteMessage = result.updated ? "The saved job site was updated." : "Saved to your job sites."
+        } catch {
+            errorMessage = userMessage(for: error)
+        }
     }
 
     private func shareTracking(_ delivery: Delivery) async {
@@ -552,10 +752,14 @@ struct DeliveryFormView: View {
         dropoffContact = ""
         dropoffPhone = ""
         requestedDate = Date()
+        hasDate = true
         requestedWindow = ""
         items = ""
         notes = ""
         signatureRequired = false
+        fileQueue.clear()
+        copiedMilesSource = nil
+        original = nil
         loadType = .bed
         rush = false
         afterHours = false
@@ -570,6 +774,8 @@ struct DeliveryFormView: View {
 struct DeliverySuccessView: View {
     let delivery: Delivery
     let sharing: Bool
+    /// Order files picked on the form, uploading or failed.
+    var fileQueue: OrderFileQueue?
     let onShare: () -> Void
     let onBookAnother: () -> Void
 
@@ -602,6 +808,9 @@ struct DeliverySuccessView: View {
                     .frame(maxWidth: .infinity)
                     .background(Brand.card, in: RoundedRectangle(cornerRadius: 12))
                 }
+                if let fileQueue, !fileQueue.items.isEmpty {
+                    filesStatus(fileQueue)
+                }
                 Text("Brandon gets a notification right away. You'll see updates in Deliveries.")
                     .font(.subheadline)
                     .foregroundStyle(Brand.secondaryText)
@@ -630,5 +839,41 @@ struct DeliverySuccessView: View {
             .padding(24)
         }
         .background(Brand.background)
+    }
+
+    /// "Uploading files…", or the delivery is booked but a file didn't upload, with Retry for each.
+    private func filesStatus(_ queue: OrderFileQueue) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            if queue.failedCount > 0 {
+                Label(queue.failedCount == 1
+                      ? "Your delivery is booked, but 1 file didn't upload."
+                      : "Your delivery is booked, but \(queue.failedCount) files didn't upload.",
+                      systemImage: "exclamationmark.triangle.fill")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(Brand.danger)
+            } else {
+                ProgressView("Uploading files…")
+            }
+            ForEach(queue.items) { item in
+                HStack {
+                    Text(item.name)
+                        .lineLimit(1)
+                    Spacer(minLength: 8)
+                    switch item.state {
+                    case .uploading, .waiting:
+                        ProgressView()
+                    case .failed:
+                        Button("Retry") {
+                            Task { await queue.upload(item.id, deliveryID: delivery.id) }
+                        }
+                        .buttonStyle(.bordered)
+                    }
+                }
+                .font(.subheadline)
+            }
+        }
+        .padding()
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Brand.card, in: RoundedRectangle(cornerRadius: 12))
     }
 }

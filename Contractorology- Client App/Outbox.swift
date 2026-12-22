@@ -95,6 +95,8 @@ nonisolated enum OutboxAction: Codable, Sendable {
     case tracking(on: Bool)
     /// Arrived, Loading / Unloading started, or Undo arrival (`POST /deliveries/{id}/wait`).
     case wait(OutboxWaitAction)
+    /// A damage or shortage report with its photos (`POST /deliveries/{id}/issues`).
+    case issue(OutboxIssueAction)
     case photo(OutboxPhotoAction)
     case signature(OutboxSignatureAction)
     /// `PATCH /deliveries/{id}` with `driver_notes` (nil clears them).
@@ -186,8 +188,15 @@ nonisolated struct OutboxItem: Codable, Identifiable, Sendable {
         case .photo(let photo): photo.fileName
         case .signature(let signature): signature.fileName
         case .expenseReceipt(let receipt): receipt.fileName
+        case .issue(let issue): issue.fileNames.first
         default: nil
         }
+    }
+
+    /// Every file this item keeps on disk (a problem report can have several photos).
+    var fileNames: [String] {
+        if case .issue(let issue) = action { return issue.fileNames }
+        return fileName.map { [$0] } ?? []
     }
 
     /// True for a Delivered status refused because the signature is missing (409): fixable with a note and `force`.
@@ -205,6 +214,8 @@ nonisolated struct OutboxItem: Codable, Identifiable, Sendable {
             return on ? "Start driving" : "Stop sharing location"
         case .wait(let wait):
             return wait.title
+        case .issue(let issue):
+            return issue.title
         case .photo(let photo):
             return "\(photo.kind.label) photo"
         case .signature(let signature):
@@ -657,6 +668,20 @@ final class Outbox {
                 .post, "/deliveries/\(deliveryID)/wait", body: wait)
             return response.delivery
 
+        case .issue(let issue):
+            var form = MultipartForm()
+            form.addField("stage", issue.stage.rawValue)
+            form.addField("reason", issue.reason.rawValue)
+            form.addField("note", issue.note)
+            form.addField("client_id", issue.clientID.uuidString.lowercased())
+            form.addField("at", APIClient.isoString(from: issue.at))
+            for (index, name) in issue.fileNames.enumerated() {
+                let data = try Data(contentsOf: fileURL(name))
+                form.addFile("file", filename: "problem-\(index + 1).jpg", mimeType: UploadFileType.jpeg.mimeType, data: data)
+            }
+            let _: EmptyResponse = try await api.upload("/deliveries/\(deliveryID)/issues", form: form)
+            return nil
+
         case .photo(let photo):
             let saved = try Data(contentsOf: fileURL(photo.fileName))
             // The server checks the real file type: send JPEG or HEIC as is, anything else re-encoded as JPEG.
@@ -937,8 +962,17 @@ final class Outbox {
     }
 
     private func deleteFile(of item: OutboxItem) {
-        guard let name = item.fileName else { return }
-        try? FileManager.default.removeItem(at: fileURL(name))
+        for name in item.fileNames {
+            try? FileManager.default.removeItem(at: fileURL(name))
+        }
+    }
+
+    /// Problem reports for this delivery still waiting to upload.
+    func pendingIssues(deliveryID: String) -> [OutboxIssueAction] {
+        items.compactMap {
+            guard $0.deliveryID == deliveryID, case .issue(let issue) = $0.action else { return nil }
+            return issue
+        }
     }
 }
 #endif
