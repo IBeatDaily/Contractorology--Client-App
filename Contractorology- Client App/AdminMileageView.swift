@@ -19,6 +19,10 @@ struct MileageView: View {
     @State private var tripToDelete: MileageTrip?
     @State private var exporting = false
     @State private var share: ShareItem?
+    @State private var confirmingImport = false
+    @State private var importing = false
+    /// "Added 3 days, 351 miles" or "Nothing new to add", with what was skipped.
+    @State private var importResult: (title: String, message: String)?
 
     private var trips: [MileageTrip] {
         (log?.trips ?? []).sorted {
@@ -85,6 +89,27 @@ struct MileageView: View {
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
                 Button {
+                    confirmingImport = true
+                } label: {
+                    if importing {
+                        ProgressView()
+                            .accessibilityLabel("Adding miles from invoices")
+                    } else {
+                        Label("Add miles from invoices", systemImage: "doc.text.magnifyingglass")
+                    }
+                }
+                .disabled(importing)
+                .accessibilityIdentifier("importMileageFromInvoicesButton")
+                // Attached to the button so the dialog points at it where it shows as a popover.
+                .confirmationDialog("Add miles from invoices?", isPresented: $confirmingImport, titleVisibility: .visible) {
+                    Button("Add Miles") { Task { await importFromInvoices() } }
+                    Button("Cancel", role: .cancel) {}
+                } message: {
+                    Text("Adds a day to the mileage log for each service day with miles on your invoices. Days that already have miles in the log are skipped.")
+                }
+            }
+            ToolbarItem(placement: .topBarTrailing) {
+                Button {
                     Task { await exportCSV() }
                 } label: {
                     if exporting {
@@ -136,6 +161,11 @@ struct MileageView: View {
         } message: { trip in
             Text("\(Fmt.day(trip.date) ?? trip.date), \(Fmt.milesOneDecimal(trip.miles))")
         }
+        .alert(importResult?.title ?? "", isPresented: Binding(get: { importResult != nil }, set: { if !$0 { importResult = nil } })) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text(importResult?.message ?? "")
+        }
         .errorAlert($actionError)
         .shareSheet($share)
     }
@@ -182,6 +212,32 @@ struct MileageView: View {
         } catch {
             actionError = userMessage(for: error)
         }
+    }
+
+    /// POST /mileage/import-from-invoices (online only), then reloads the log.
+    private func importFromInvoices() async {
+        importing = true
+        defer { importing = false }
+        do {
+            let result = try await session.api.importMileageFromInvoices()
+            importResult = Self.importSummary(result)
+            await load()
+        } catch {
+            actionError = userMessage(for: error)
+        }
+    }
+
+    static func importSummary(_ result: MileageImportResult) -> (title: String, message: String) {
+        let added = result.added ?? 0
+        let skipped = result.skippedExisting ?? 0
+        let skippedText = skipped > 0
+            ? "\(skipped) invoice day\(skipped == 1 ? " was" : "s were") skipped because the log already has miles for that date."
+            : ""
+        guard added > 0 else {
+            return ("Nothing new to add", skippedText.isEmpty ? "Every invoice day with miles is already in the log." : skippedText)
+        }
+        let miles = (result.miles ?? 0).formatted(.number.precision(.fractionLength(0...1)))
+        return ("Added \(added) day\(added == 1 ? "" : "s"), \(miles) miles", skippedText)
     }
 
     private func exportCSV() async {

@@ -50,6 +50,10 @@ final class InvoiceStore {
     /// Invoices waiting for a number first (newest first), then the portal's invoices with any waiting
     /// changes laid on top, highest number first.
     var invoices: [Invoice] {
+        EditorTrace.measure("InvoiceStore.invoices") { mergedInvoices() }
+    }
+
+    private func mergedInvoices() -> [Invoice] {
         var list = serverInvoices
         var pending: [(Date, Invoice)] = []
         for item in Outbox.shared.items {
@@ -77,6 +81,26 @@ final class InvoiceStore {
 
     func invoice(id: String) -> Invoice? {
         invoices.first { $0.id == id }
+    }
+
+    /// One invoice the portal already has, found by `client_ref` (or id), with only its own waiting changes
+    /// laid on top. Gives the same result as `invoice(id:)` for that invoice without rebuilding the whole
+    /// list, and does no JSON work when nothing is waiting for it.
+    func portalInvoice(clientRef: String, id: String?) -> Invoice? {
+        guard var result = serverInvoices.first(where: { $0.clientRef == clientRef || (id != nil && $0.id == id) }) else {
+            return nil
+        }
+        for item in Outbox.shared.items {
+            switch item.action {
+            case .invoiceCreate(let create) where create.clientRef == result.clientRef:
+                result = Self.applying(JSONData.decode(create.body), to: result) ?? result
+            case .invoicePatch(let patch) where Self.matches(result, id: patch.invoiceID, clientRef: patch.clientRef):
+                result = Self.applying(JSONData.decode(patch.body), to: result) ?? result
+            default:
+                break
+            }
+        }
+        return result
     }
 
     func invoice(clientRef: String) -> Invoice? {

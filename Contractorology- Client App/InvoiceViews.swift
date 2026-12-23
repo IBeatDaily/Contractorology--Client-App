@@ -338,7 +338,7 @@ struct InvoicesView: View {
             if invoice.statusKind == .draft || invoice.statusKind == .sent {
                 // Through the outbox like the preview's switch: shows right away and works offline.
                 Button(invoice.isPayOnline ? "Turn Off Pay Link" : "Turn On Pay Link",
-                       systemImage: invoice.isPayOnline ? "link.badge.minus" : "link.badge.plus") {
+                       systemImage: invoice.isPayOnline ? "minus.circle" : "link.badge.plus") {
                     store.updateFields(["pay_online": !invoice.isPayOnline], on: invoice)
                 }
                 if let payURL = invoice.payUrl?.nilIfBlank {

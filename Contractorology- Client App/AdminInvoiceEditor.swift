@@ -4,8 +4,54 @@
 // adjustments are written to the portal as plain invoice lines in the invoice app's exact format, with the
 // rates from the portal's `day_rate`. Edits save on their own through the Outbox.
 
+import os
 import SwiftUI
 import UIKit
+
+/// Debug builds only: os_signpost intervals (subsystem = bundle id, category "InvoiceEditor") around the
+/// editor's save, mileage load and invoice store lookups, for Instruments' os_signpost / Points of Interest.
+/// Each duration is also written to the log at debug level. Release builds run the work with nothing added.
+enum EditorTrace {
+    #if DEBUG
+    private static let subsystem = Bundle.main.bundleIdentifier ?? "Contractorology"
+    private static let signposter = OSSignposter(subsystem: subsystem, category: "InvoiceEditor")
+    private static let logger = Logger(subsystem: subsystem, category: "InvoiceEditor")
+
+    struct Interval {
+        fileprivate let name: StaticString
+        fileprivate let state: OSSignpostIntervalState
+        fileprivate let start: ContinuousClock.Instant
+    }
+
+    static func begin(_ name: StaticString) -> Interval {
+        Interval(name: name, state: signposter.beginInterval(name), start: .now)
+    }
+
+    static func end(_ interval: Interval) {
+        signposter.endInterval(interval.name, interval.state)
+        let elapsed = interval.start.duration(to: .now)
+        logger.debug("\(String(describing: interval.name), privacy: .public) took \(String(describing: elapsed), privacy: .public)")
+    }
+
+    static func measure<T>(_ name: StaticString, _ work: () throws -> T) rethrows -> T {
+        let interval = begin(name)
+        defer { end(interval) }
+        return try work()
+    }
+
+    /// A single point in time (for example each time the editor's body runs).
+    static func event(_ name: StaticString) {
+        signposter.emitEvent(name)
+        logger.debug("\(String(describing: name), privacy: .public)")
+    }
+    #else
+    @inline(__always) static func event(_ name: StaticString) {}
+    struct Interval {}
+    @inline(__always) static func begin(_ name: StaticString) -> Interval { Interval() }
+    @inline(__always) static func end(_ interval: Interval) {}
+    @inline(__always) static func measure<T>(_ name: StaticString, _ work: () throws -> T) rethrows -> T { try work() }
+    #endif
+}
 
 /// Loads the invoice (from the saved list, or the portal) and opens the editor.
 struct InvoiceEditorView: View {
@@ -162,10 +208,13 @@ struct InvoiceEditorForm: View {
     // MARK: Body
 
     var body: some View {
+        let _ = EditorTrace.event("Editor body")
         let locked = draft.isLocked
+        // Looked up once per render; the pay link switch and Copy button read this copy.
+        let portalCopy = storeInvoice
         VStack(spacing: 0) {
             Form {
-                invoiceSection(locked: locked)
+                invoiceSection(locked: locked, portalCopy: portalCopy)
 
                 billToSection
                     .disabled(locked)
@@ -283,7 +332,7 @@ struct InvoiceEditorForm: View {
     // MARK: Sections
 
     @ViewBuilder
-    private func invoiceSection(locked: Bool) -> some View {
+    private func invoiceSection(locked: Bool, portalCopy: Invoice?) -> some View {
         Section("Invoice") {
             if draft.status == .void {
                 Label("This invoice is void. It keeps its number and doesn't count as income.", systemImage: "xmark.circle")
@@ -322,9 +371,9 @@ struct InvoiceEditorForm: View {
                 }
             }
             // Not disabled when locked: the pay link can still be switched on a sent invoice.
-            if let shown = storeInvoice, draft.status == .draft || draft.status == .sent {
+            if let shown = portalCopy, draft.status == .draft || draft.status == .sent {
                 VStack(alignment: .leading, spacing: 4) {
-                    Toggle("Show pay link", isOn: payLinkBinding)
+                    Toggle("Show pay link", isOn: payLinkBinding(shown))
                         .accessibilityIdentifier("payLinkToggle")
                     Text("Lets the customer pay this invoice online by card.")
                         .font(.caption)
@@ -348,45 +397,46 @@ struct InvoiceEditorForm: View {
     /// link is read and written here, never on the draft, so autosaving the draft can't overwrite it.
     /// Invoices still waiting for their number are left out: autosave replaces their queued create.
     private var storeInvoice: Invoice? {
-        guard let saved = store.serverInvoices.first(where: {
-            $0.clientRef == draft.clientRef || (draft.serverID != nil && $0.id == draft.serverID)
-        }) else { return nil }
-        return store.invoice(id: saved.id) ?? saved
+        EditorTrace.measure("Editor storeInvoice") {
+            store.portalInvoice(clientRef: draft.clientRef, id: draft.serverID)
+        }
     }
 
     /// "Show pay link": saves waiting draft edits first, then queues the change through the outbox (works
     /// offline). The store shows the new value right away; switching on refreshes once it's sent.
-    private var payLinkBinding: Binding<Bool> {
-        Binding(get: { storeInvoice?.isPayOnline ?? false }, set: { newValue in
-            guard storeInvoice?.isPayOnline != newValue else { return }
+    /// Reads the copy looked up for this render (SwiftUI reads a binding many times per update).
+    private func payLinkBinding(_ shown: Invoice) -> Binding<Bool> {
+        Binding(get: { shown.isPayOnline }, set: { newValue in
+            guard newValue != shown.isPayOnline else { return }
             saveTask?.cancel()
             saveNow()
+            // Looked up again: saving may have just queued an edit for this invoice.
             guard let target = storeInvoice else { return }
             store.updateFields(["pay_online": newValue], on: target)
             payLinkTask?.cancel()
             if newValue {
-                payLinkTask = Task { await refreshAfterPayLinkSent(id: target.id) }
+                payLinkTask = Task { await refreshAfterPayLinkSent(target) }
             }
         })
     }
 
     /// Waits for this invoice's queued changes to reach the portal, then loads it again so `pay_url`
-    /// fills in. Offline it keeps waiting until the outbox sends; it stops if a change is refused.
-    private func refreshAfterPayLinkSent(id: String) async {
+    /// fills in. Offline it keeps waiting until the outbox sends. It stops when a change is refused, when
+    /// a newer switch replaces it, or when the editor closes.
+    private func refreshAfterPayLinkSent(_ target: Invoice) async {
         Outbox.shared.resume()
         while !Task.isCancelled {
-            guard let current = store.invoice(id: id) else { return }
-            let waiting = store.pendingItems(for: current)
+            // Matched by id and client_ref straight from the outbox, without rebuilding the invoice list.
+            let waiting = store.pendingItems(for: target)
             if waiting.isEmpty { break }
             if waiting.contains(where: \.isBlocked) { return }
             try? await Task.sleep(for: .seconds(1))
         }
         guard !Task.isCancelled,
-              let fresh = try? await APIClient.shared.invoice(id: id),
+              let fresh = try? await APIClient.shared.invoice(id: target.id),
               !Task.isCancelled,
-              let current = store.invoice(id: id),
-              store.pendingItems(for: current).isEmpty else { return }
-        store.serverSaved(fresh, clientRef: current.clientRef)
+              store.pendingItems(for: target).isEmpty else { return }
+        store.serverSaved(fresh, clientRef: target.clientRef)
     }
 
     private var statusBinding: Binding<InvoiceStatus> {
@@ -743,6 +793,8 @@ struct InvoiceEditorForm: View {
     /// portal answered, so offline the last numbers stay as they are.
     private func loadMileage() async {
         guard let match = dayMilesMatch, let range = mileageRange else { return }
+        let trace = EditorTrace.begin("Editor loadMileage")
+        defer { EditorTrace.end(trace) }
         let cacheName = "mileage-\(range.from)_\(range.to)"
         if let cached = OfflineCache.finance(MileageCacheEntry.self, name: cacheName) {
             mileage = cached.summary
@@ -784,6 +836,8 @@ struct InvoiceEditorForm: View {
 
     /// Hands the changes to the outbox. A new invoice is created once it has a line (the portal needs one).
     private func saveNow() {
+        let trace = EditorTrace.begin("Editor saveNow")
+        defer { EditorTrace.end(trace) }
         adoptServerID()
         guard draft != baseline else { return }
         if baseline == nil && draft.lines(rate).isEmpty { return }

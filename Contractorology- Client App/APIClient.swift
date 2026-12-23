@@ -803,6 +803,33 @@ nonisolated struct TrustedDevicesResponse: Codable, Sendable {
     let devices: [TrustedDevice]?
 }
 
+/// `GET /me/two-step`.
+nonisolated struct TwoStepStatus: Decodable, Sendable {
+    let enabled: FlexBool?
+    let backupCodesLeft: Int?
+
+    var isOn: Bool { enabled?.value ?? false }
+}
+
+/// `POST /me/two-step/start`. Kept in memory only while the setup screen is open; never saved.
+nonisolated struct TwoStepSetup: Decodable, Sendable {
+    let key: String
+    let keySpaced: String?
+    let otpauthUrl: String?
+}
+
+/// `POST /me/two-step/confirm` and `/me/two-step/backup-codes`.
+nonisolated struct BackupCodesResponse: Decodable, Sendable {
+    let backupCodes: [String]?
+}
+
+/// `POST /mileage/import-from-invoices`.
+nonisolated struct MileageImportResult: Decodable, Sendable {
+    let added: Int?
+    let miles: Double?
+    let skippedExisting: Int?
+}
+
 /// A login on a new device waiting for approval (GET /me/device-approvals).
 nonisolated struct DeviceApproval: Codable, Identifiable, Hashable, Sendable {
     let id: String
@@ -1164,7 +1191,15 @@ final class APIClient {
     static let baseURL = URL(string: "https://portal.contractorology.co/api")!
 
     /// The saved login token, mirrored from the Keychain.
-    private(set) var token: String? = KeychainStore.loadToken()
+    private(set) var token: String? = APIClient.startingToken()
+
+    private static func startingToken() -> String? {
+        #if DEBUG && ADMIN
+        // The demo invoice server needs a token so the outbox and invoice list run. Never saved.
+        if DemoMode.hasInvoiceServer { return "demo-token" }
+        #endif
+        return KeychainStore.loadToken()
+    }
 
     /// Called when any request made with a token gets a 401.
     @ObservationIgnored var onUnauthorized: (() -> Void)?
@@ -1237,8 +1272,11 @@ final class APIClient {
         #if DEBUG
         if DemoMode.isOn {
             // Screenshot mode: answer from sample data, never touch the server.
-            try await Task.sleep(for: .milliseconds(150))
-            guard let (data, status) = DemoMode.response(method: method, path: path, query: query, body: body),
+            let latency = UserDefaults.standard.integer(forKey: "DemoLatencyMs")
+            try await Task.sleep(for: .milliseconds(latency > 0 ? latency : 150))
+            // JSON sent as raw data (the outbox's invoice bodies) is handed over as a dictionary too.
+            let demoBody = body ?? rawBody.flatMap { (try? JSONSerialization.jsonObject(with: $0.data)) as? JSONBody }
+            guard let (data, status) = DemoMode.response(method: method, path: path, query: query, body: demoBody),
                   let response = HTTPURLResponse(url: Self.baseURL, statusCode: status, httpVersion: nil, headerFields: nil) else {
                 throw APIError.server(status: 404, message: "Not available in screenshot mode.")
             }
@@ -1562,6 +1600,33 @@ final class APIClient {
         _ = try await data("DELETE", "/me/trusted-devices/\(encoded)")
     }
 
+    // MARK: Admin: two step login (never queued or cached; needs a connection)
+
+    func twoStepStatus() async throws -> TwoStepStatus {
+        try await send("GET", "/me/two-step")
+    }
+
+    /// Checks the password and returns a new key for the authenticator app. Nothing is on yet.
+    func startTwoStep(currentPassword: String) async throws -> TwoStepSetup {
+        try await send("POST", "/me/two-step/start", body: ["current_password": currentPassword])
+    }
+
+    /// Turns two step login on with the first code from the authenticator app. Returns the backup codes,
+    /// which the server shows only this once.
+    func confirmTwoStep(code: String) async throws -> [String] {
+        try await send("POST", "/me/two-step/confirm", body: ["code": code], as: BackupCodesResponse.self).backupCodes ?? []
+    }
+
+    /// A new set of backup codes; the old ones stop working.
+    func newBackupCodes(currentPassword: String, code: String) async throws -> [String] {
+        try await send("POST", "/me/two-step/backup-codes", body: ["current_password": currentPassword, "code": code],
+                       as: BackupCodesResponse.self).backupCodes ?? []
+    }
+
+    func disableTwoStep(currentPassword: String, code: String) async throws {
+        _ = try await data("POST", "/me/two-step/disable", body: ["current_password": currentPassword, "code": code])
+    }
+
     // MARK: Admin: approving new device logins (never queued; needs a connection)
 
     func deviceApprovals() async throws -> DeviceApprovalsResponse {
@@ -1688,6 +1753,17 @@ final class APIClient {
 
     func exportEverything() async throws -> URL {
         try await downloadFile("/admin/export", fallbackName: "contractorology-portal-backup.json")
+    }
+
+    /// One nightly backup, `date` as `YYYY-MM-DD`.
+    func downloadBackup(date: String) async throws -> URL {
+        let encoded = date.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? date
+        return try await downloadFile("/admin/backups/\(encoded)", fallbackName: "contractorology-backup-\(date).json")
+    }
+
+    /// Adds a mileage day for every invoice service day with miles that has no mileage yet.
+    func importMileageFromInvoices() async throws -> MileageImportResult {
+        try await send("POST", "/mileage/import-from-invoices", body: [:])
     }
 
     // MARK: Admin: security log

@@ -285,6 +285,8 @@ struct BackupsView: View {
     @State private var exporting = false
     @State private var share: ShareItem?
     @State private var notice: String?
+    /// The backup being downloaded (one at a time, so a second tap does nothing).
+    @State private var downloadingDate: String?
 
     var body: some View {
         Group {
@@ -346,32 +348,70 @@ struct BackupsView: View {
                     Text("No saved backups yet.").foregroundStyle(Brand.secondaryText)
                 }
                 ForEach(backups) { backup in
-                    VStack(alignment: .leading, spacing: 3) {
-                        HStack {
-                            Text(Fmt.longDay(backup.date) ?? backup.date)
-                                .font(.headline)
-                            Spacer()
-                            Text(Fmt.bytes(backup.bytes))
-                                .font(.subheadline)
-                                .foregroundStyle(Brand.secondaryText)
-                        }
-                        let rows = (backup.counts ?? [:]).values.reduce(0, +)
-                        Text([Fmt.dateTime(backup.savedAt).map { "Saved \($0)" },
-                              rows > 0 ? "\(Int(rows)) rows" : nil].compactMap { $0 }.joined(separator: " • "))
-                            .font(.caption)
-                            .foregroundStyle(Brand.secondaryText)
+                    Button {
+                        Task { await download(backup) }
+                    } label: {
+                        backupRow(backup)
                     }
-                    .accessibilityElement(children: .combine)
+                    .buttonStyle(.plain)
+                    .disabled(downloadingDate != nil)
+                    .accessibilityHint("Downloads this backup")
                 }
             } header: {
                 Text("Saved backups")
             } footer: {
-                Text("The server saves one every night and keeps \(list.keepDays ?? 90) days.")
+                Text("The server saves one every night and keeps \(list.keepDays ?? 90) days. Tap one to download it.")
             }
             .brandRow()
         }
         .listStyle(.insetGrouped)
         .brandListBackground()
+    }
+
+    private func backupRow(_ backup: Backup) -> some View {
+        HStack(spacing: 12) {
+            VStack(alignment: .leading, spacing: 3) {
+                HStack {
+                    Text(Fmt.longDay(backup.date) ?? backup.date)
+                        .font(.headline)
+                    Spacer()
+                    Text(Fmt.bytes(backup.bytes))
+                        .font(.subheadline)
+                        .foregroundStyle(Brand.secondaryText)
+                }
+                let rows = (backup.counts ?? [:]).values.reduce(0, +)
+                Text([Fmt.dateTime(backup.savedAt).map { "Saved \($0)" },
+                      rows > 0 ? "\(Int(rows)) rows" : nil].compactMap { $0 }.joined(separator: " • "))
+                    .font(.caption)
+                    .foregroundStyle(Brand.secondaryText)
+            }
+            Group {
+                if downloadingDate == backup.date {
+                    ProgressView()
+                } else {
+                    Image(systemName: "arrow.down.circle")
+                        .font(.title3)
+                        .foregroundStyle(Brand.tint)
+                }
+            }
+            .frame(width: 28)
+        }
+        .foregroundStyle(Brand.ink)
+        .contentShape(Rectangle())
+        .accessibilityElement(children: .combine)
+        .accessibilityValue(downloadingDate == backup.date ? "Downloading" : "")
+    }
+
+    /// GET /admin/backups/{date}, then the share sheet (like Download everything).
+    private func download(_ backup: Backup) async {
+        guard downloadingDate == nil else { return }
+        downloadingDate = backup.date
+        defer { downloadingDate = nil }
+        do {
+            share = ShareItem(try await session.api.downloadBackup(date: backup.date))
+        } catch {
+            errorMessage = userMessage(for: error)
+        }
     }
 
     private func load() async {

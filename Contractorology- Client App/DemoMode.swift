@@ -266,9 +266,176 @@ enum DemoMode {
         return new
     }
 
+    // MARK: Invoice server (-DemoInvoices YES)
+
+    /// `-DemoScreen admin -DemoInvoices YES` adds weekly invoices, saving and editing them through the
+    /// outbox, the mileage log (and Add miles from invoices), saved backups, and two step login, so these
+    /// screens can be tried without the portal. Its login token turns the app lock on, so also pass
+    /// `-requireFaceID "<false/>"` on a simulator.
+    /// `-DemoInvoiceCount 120` sets how many weekly invoices there are (60 if not set) and
+    /// `-DemoLatencyMs 4000` how long each answer takes.
+    static var hasInvoiceServer: Bool {
+        isOn && isAdmin && UserDefaults.standard.bool(forKey: "DemoInvoices")
+    }
+
+    private static var demoInvoices: [[String: Any]] = makeDemoInvoices()
+    private static var nextInvoiceNumber = 1009
+    private static var demoTwoStepOn = false
+    private static var demoBackupCodesLeft = 0
+    private static var demoMileageImported = false
+
+    /// Weekly invoices one week apart, newest (#1008, sent, Dec 14 to 18) first.
+    private static func makeDemoInvoices() -> [[String: Any]] {
+        let setCount = UserDefaults.standard.integer(forKey: "DemoInvoiceCount")
+        let count = setCount > 0 ? setCount : 60
+        guard let firstMonday = PortalDay.date("2026-12-14") else { return [] }
+        return (0..<count).map { index in
+            let monday = PortalDay.addingDays(-7 * index, to: firstMonday)
+            var draft = InvoiceDraft(
+                serverID: nil, clientRef: "demo-ref-\(index)", number: nil, kind: "weekly",
+                status: index == 0 ? .sent : .paid,
+                invoiceDate: PortalDay.addingDays(5, to: monday), dueDate: PortalDay.addingDays(15, to: monday))
+            draft.days = (0..<5).map { offset in
+                WeeklyDay(date: PortalDay.addingDays(offset, to: monday), miles: 290 + offset * 9,
+                          reference: offset == 2 ? "PO 4471" : "")
+            }
+            draft.adjustments = index == 0 ? [WeeklyAdjustment(title: WeeklyAdjustment.setupTitle, amount: 100, isSetupDiscount: true)] : []
+            var invoice = draft.createBody(.standard, clientEmail: nil)
+            invoice["id"] = "demo-inv-\(index)"
+            invoice["number"] = 1008 - index
+            invoice["pay_online"] = true
+            invoice["pay_url"] = "https://portal.contractorology.co/pay/demo-\(index)"
+            if index > 0 {
+                invoice["paid_at"] = APIClient.isoString(from: PortalDay.addingDays(12, to: monday))
+                invoice["paid_amount"] = draft.total(.standard)
+            } else {
+                invoice["sent_at"] = now
+            }
+            return withTotals(invoice)
+        }
+    }
+
+    private static func withTotals(_ invoice: [String: Any]) -> [String: Any] {
+        var result = invoice
+        let amounts = (invoice["lines"] as? [[String: Any]] ?? []).map { ($0["amount"] as? Double) ?? 0 }
+        result["subtotal"] = amounts.filter { $0 > 0 }.reduce(0, +)
+        result["credits"] = amounts.filter { $0 < 0 }.reduce(0, +)
+        result["total"] = InvoiceDraft.cents(amounts.reduce(0, +))
+        result["updated_at"] = APIClient.isoString(from: .now)
+        return result
+    }
+
+    /// Confirmed trips for the Winsupply weekdays up to today, and an unconfirmed one tomorrow.
+    private static func demoMileage(from: String, to: String) -> [String: Any] {
+        var trips: [[String: Any]] = []
+        guard var day = PortalDay.date(from), let end = PortalDay.date(to) else { return ["trips": trips] }
+        let today = Calendar.current.startOfDay(for: .now)
+        while day <= end {
+            if !Calendar.current.isDateInWeekend(day) && day <= PortalDay.addingDays(1, to: today) {
+                let key = PortalDay.string(day)
+                trips.append([
+                    "id": "demo-trip-\(key)", "date": key, "miles": 300 + Calendar.current.component(.day, from: day),
+                    "purpose": "Deliveries", "company_id": NSNull(), "company_name": InvoiceDefaults.clientName,
+                    "source": "app_gps", "confirmed_at": day <= today ? now : NSNull(),
+                ])
+            }
+            day = PortalDay.addingDays(1, to: day)
+        }
+        return ["from": from, "to": to, "trips": trips]
+    }
+
+    private static func invoiceResponse(method: String, parts: [String], query: [String: String?],
+                                        body: JSONBody) -> (object: Any, status: Int)? {
+        switch (method, parts.first ?? "", parts.count) {
+        case ("GET", "invoices", 1):
+            return (["invoices": demoInvoices, "server_time": APIClient.isoString(from: .now)], 200)
+        case ("GET", "invoices", 2):
+            guard let invoice = demoInvoices.first(where: { $0["id"] as? String == parts[1] }) else { return nil }
+            return (["invoice": invoice], 200)
+        case ("POST", "invoices", 1):
+            // Same client_ref twice (a retry) answers with the invoice already made, like the portal.
+            if let ref = body["client_ref"] as? String,
+               let existing = demoInvoices.first(where: { $0["client_ref"] as? String == ref }) {
+                return (["invoice": existing], 200)
+            }
+            var invoice = body
+            // A fresh id every time: the app keeps invoices from earlier runs, and this list starts over.
+            invoice["id"] = "demo-inv-new-\(UUID().uuidString.lowercased())"
+            invoice["number"] = nextInvoiceNumber
+            invoice["created_at"] = APIClient.isoString(from: .now)
+            invoice["pay_online"] = invoice["pay_online"] ?? true
+            if invoice["pay_online"] as? Bool == true {
+                invoice["pay_url"] = "https://portal.contractorology.co/pay/demo-\(nextInvoiceNumber)"
+            }
+            nextInvoiceNumber += 1
+            let saved = withTotals(invoice)
+            demoInvoices.insert(saved, at: 0)
+            return (["invoice": saved], 201)
+        case ("PATCH", "invoices", 2):
+            guard let index = demoInvoices.firstIndex(where: { $0["id"] as? String == parts[1] }) else { return nil }
+            for (key, value) in body { demoInvoices[index][key] = value }
+            if let payOnline = body["pay_online"] as? Bool {
+                demoInvoices[index]["pay_url"] = payOnline
+                    ? "https://portal.contractorology.co/pay/\(parts[1])" as Any : NSNull()
+            }
+            demoInvoices[index] = withTotals(demoInvoices[index])
+            return (["invoice": demoInvoices[index]], 200)
+        // Two step login. Any password works except "wrong"; any code works except 000000.
+        case ("GET", "me", 2) where parts[1] == "two-step":
+            return (["enabled": demoTwoStepOn, "backup_codes_left": demoTwoStepOn ? demoBackupCodesLeft : 0], 200)
+        case ("POST", "me", 3) where parts[1] == "two-step":
+            if parts[2] != "confirm", body["current_password"] as? String == "wrong" {
+                return (["error": "Current password is incorrect"], 400)
+            }
+            if parts[2] != "start", (body["code"] as? String ?? "").filter({ !$0.isWhitespace }) == "000000" {
+                return (["error": "That code isn't right. Enter the newest 6 digit code from your authenticator app, or one of your backup codes."], 400)
+            }
+            let codes = (1...8).map { _ in String(UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(10)).lowercased() }
+            switch parts[2] {
+            case "start":
+                let key = "JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP"
+                return (["key": key, "key_spaced": "JBSW Y3DP EHPK 3PXP JBSW Y3DP EHPK 3PXP",
+                         "otpauth_url": "otpauth://totp/Contractorology%20Portal:admin%40example.com?secret=\(key)&issuer=Contractorology%20Portal&algorithm=SHA1&digits=6&period=30"], 200)
+            case "confirm":
+                demoTwoStepOn = true
+                demoBackupCodesLeft = 2
+                return (["enabled": true, "backup_codes": codes], 200)
+            case "backup-codes":
+                demoBackupCodesLeft = 8
+                return (["backup_codes": codes], 200)
+            case "disable":
+                demoTwoStepOn = false
+                return (["enabled": false], 200)
+            default:
+                return nil
+            }
+        // Backups and the mileage import.
+        case ("GET", "admin", 2) where parts[1] == "backups":
+            return (["keep_days": 90, "backups": ["2026-12-22", "2026-12-21", "2026-12-20"].map {
+                ["date": $0, "bytes": 1_843_200, "saved_at": "\($0)T10:00:00.000Z", "counts": ["invoices": 121, "deliveries": 340]]
+            }], 200)
+        case ("GET", "admin", 3) where parts[1] == "backups":
+            return (["date": parts[2], "tables": ["invoices": demoInvoices.count]], 200)
+        case ("POST", "mileage", 2) where parts[1] == "import-from-invoices":
+            defer { demoMileageImported = true }
+            return demoMileageImported
+                ? (["added": 0, "miles": 0, "skipped_existing": 5], 200)
+                : (["added": 3, "miles": 351, "skipped_existing": 2], 200)
+        case ("GET", "mileage", 1):
+            let from = (query["from"] ?? nil) ?? "2026-12-01"
+            let to = (query["to"] ?? nil) ?? PortalDay.string(.now)
+            return (demoMileage(from: from, to: to), 200)
+        default:
+            return nil
+        }
+    }
+
     private static func adminResponse(method: String, path: String, query: [String: String?],
                                       body: JSONBody) -> (object: Any, status: Int)? {
         let parts = path.split(separator: "/").map(String.init)
+        if hasInvoiceServer, let answer = invoiceResponse(method: method, parts: parts, query: query, body: body) {
+            return answer
+        }
         switch (method, parts.first ?? "", parts.count) {
         case ("GET", "admin", 2) where parts[1] == "companies":
             let all = query["include_archived"] != nil || query["updated_since"] != nil

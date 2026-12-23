@@ -1,4 +1,8 @@
 import SwiftUI
+#if ADMIN
+import CoreImage.CIFilterBuiltins
+import UIKit
+#endif
 
 /// Screens pushed from the Account tab.
 enum AccountRoute: Hashable {
@@ -124,6 +128,7 @@ struct AccountView: View {
 
             #if ADMIN
             if isAdmin {
+                TwoStepLoginSection()
                 ApprovedDevicesSection()
             }
             #endif
@@ -566,6 +571,445 @@ struct ApprovedDevicesSection: View {
         } catch {
             errorMessage = userMessage(for: error)
         }
+    }
+}
+
+// MARK: - Two step login (admin build only)
+
+/// Two step login for the admin account (GET /me/two-step): turn it on with an authenticator app, make new
+/// backup codes, or turn it off. Every call needs a connection. Passwords, keys and codes live only in the
+/// screens' state while they're open: never saved, logged or put in the outbox.
+struct TwoStepLoginSection: View {
+    @Environment(AppSession.self) private var session
+
+    @State private var status: TwoStepStatus?
+    @State private var loadError: String?
+    @State private var errorMessage: String?
+    @State private var sheet: TwoStepSheet.Mode?
+    @State private var confirmingTurnOff = false
+
+    var body: some View {
+        Section {
+            if let status {
+                if status.isOn {
+                    onRows(status)
+                } else {
+                    LabeledContent("Two step login", value: "Off")
+                    Button("Turn on two step login") { sheet = .turnOn }
+                        .accessibilityIdentifier("turnOnTwoStepButton")
+                }
+            } else if let loadError {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text(loadError)
+                        .foregroundStyle(Brand.secondaryText)
+                    Button("Try again") { Task { await load() } }
+                }
+            } else {
+                HStack(spacing: 8) {
+                    ProgressView()
+                    Text("Loading two step login…")
+                        .foregroundStyle(Brand.secondaryText)
+                }
+            }
+        } header: {
+            Text("Two step login")
+        } footer: {
+            Text(status?.isOn == true
+                 ? "Logging in to the admin account needs your password and a code from your authenticator app, or a backup code."
+                 : "Adds a code from an authenticator app to every admin login. Devices that are already logged in stay logged in.")
+        }
+        .brandRow()
+        .task { await load() }
+        .sheet(item: $sheet, onDismiss: { Task { await load() } }) { mode in
+            TwoStepSheet(mode: mode)
+        }
+        .errorAlert($errorMessage)
+    }
+
+    @ViewBuilder
+    private func onRows(_ status: TwoStepStatus) -> some View {
+        let left = status.backupCodesLeft ?? 0
+        LabeledContent("Two step login", value: "On")
+        LabeledContent("Backup codes left", value: "\(left)")
+        if left <= 2 {
+            Label(left == 0
+                  ? "No backup codes left. Make new ones so you can still log in without your authenticator app."
+                  : "Only \(left) backup code\(left == 1 ? "" : "s") left. Make new ones so you can still log in without your authenticator app.",
+                  systemImage: "exclamationmark.triangle.fill")
+                .font(.subheadline)
+                .foregroundStyle(.orange)
+        }
+        Button("Make new backup codes") { sheet = .newBackupCodes }
+            .accessibilityIdentifier("newBackupCodesButton")
+        Button("Turn off two step login", role: .destructive) { confirmingTurnOff = true }
+            .foregroundStyle(Brand.danger)
+            .accessibilityIdentifier("turnOffTwoStepButton")
+            // Attached to the button so the dialog points at it where it shows as a popover.
+            .confirmationDialog("Turn off two step login?", isPresented: $confirmingTurnOff, titleVisibility: .visible) {
+                Button("Turn Off", role: .destructive) { sheet = .turnOff }
+                Button("Cancel", role: .cancel) {}
+            } message: {
+                Text("Logging in to the admin account will need only your password. Your backup codes stop working.")
+            }
+    }
+
+    private func load() async {
+        do {
+            status = try await session.api.twoStepStatus()
+            loadError = nil
+        } catch {
+            guard let message = userMessage(for: error) else { return }
+            if status == nil { loadError = message } else { errorMessage = message }
+        }
+    }
+}
+
+/// Turning two step login on, making new backup codes, or turning it off. New backup codes take over the
+/// sheet, which can't be closed until "I saved these" is tapped.
+struct TwoStepSheet: View {
+    enum Mode: String, Identifiable {
+        case turnOn, newBackupCodes, turnOff
+        var id: String { rawValue }
+    }
+
+    let mode: Mode
+
+    @Environment(AppSession.self) private var session
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.openURL) private var openURL
+
+    @State private var password = ""
+    @State private var code = ""
+    @State private var setup: TwoStepSetup?
+    @State private var qrImage: UIImage?
+    @State private var backupCodes: [String]?
+    @State private var working = false
+    @State private var errorMessage: String?
+    @State private var keyCopied = false
+
+    private var title: String {
+        switch mode {
+        case .turnOn: "Two Step Login"
+        case .newBackupCodes: "New Backup Codes"
+        case .turnOff: "Turn Off Two Step Login"
+        }
+    }
+
+    /// The 6 digit code while setting up; afterwards a backup code (10 letters and numbers) works too.
+    private var codeIsReady: Bool {
+        let typed = code.filter { !$0.isWhitespace }
+        return mode == .turnOn ? typed.count == 6 && typed.allSatisfy(\.isNumber) : typed.count >= 6
+    }
+
+    var body: some View {
+        NavigationStack {
+            Group {
+                if let backupCodes {
+                    BackupCodesView(codes: backupCodes) { close() }
+                } else {
+                    form
+                }
+            }
+            .background(Brand.background)
+            .navigationTitle(backupCodes == nil ? title : "Backup Codes")
+            .navigationBarTitleDisplayMode(.inline)
+            .brandNavigationBar()
+            .toolbar {
+                if backupCodes == nil {
+                    ToolbarItem(placement: .cancellationAction) {
+                        Button("Cancel") { close() }
+                            .disabled(working)
+                    }
+                }
+            }
+            .errorAlert($errorMessage)
+        }
+        // Backup codes are shown only once: the sheet stays until "I saved these".
+        .interactiveDismissDisabled(backupCodes != nil || working)
+    }
+
+    @ViewBuilder
+    private var form: some View {
+        Form {
+            switch mode {
+            case .turnOn:
+                if let setup {
+                    authenticatorSections(setup)
+                } else {
+                    passwordSection(footer: "Enter your password to start. Nothing changes until you enter a code from your authenticator app.",
+                                    button: "Continue") { await start() }
+                }
+            case .newBackupCodes:
+                passwordAndCodeSection(footer: "Your old backup codes stop working once the new ones are made.",
+                                       button: "Make New Codes", role: nil) { await makeNewCodes() }
+            case .turnOff:
+                passwordAndCodeSection(footer: "Use the newest code from your authenticator app, or one of your backup codes.",
+                                       button: "Turn Off Two Step Login", role: .destructive) { await turnOff() }
+            }
+        }
+        .brandListBackground()
+        .disabled(working)
+    }
+
+    // MARK: Steps
+
+    private func passwordSection(footer: String, button: String, action: @escaping () async -> Void) -> some View {
+        Section {
+            SecureField("Current password", text: $password)
+                .textContentType(.password)
+                .accessibilityIdentifier("twoStepPasswordField")
+            actionButton(button, role: nil, enabled: !password.isEmpty, action: action)
+        } footer: {
+            Text(footer)
+        }
+        .brandRow()
+    }
+
+    private func passwordAndCodeSection(footer: String, button: String, role: ButtonRole?,
+                                        action: @escaping () async -> Void) -> some View {
+        Section {
+            SecureField("Current password", text: $password)
+                .textContentType(.password)
+                .accessibilityIdentifier("twoStepPasswordField")
+            codeField(prompt: "Code or backup code")
+            actionButton(button, role: role, enabled: !password.isEmpty && codeIsReady, action: action)
+        } footer: {
+            Text(footer)
+        }
+        .brandRow()
+    }
+
+    @ViewBuilder
+    private func authenticatorSections(_ setup: TwoStepSetup) -> some View {
+        Section {
+            if let link = setup.otpauthUrl.flatMap(URL.init(string:)) {
+                Button {
+                    openURL(link) { opened in
+                        if !opened {
+                            errorMessage = "No authenticator app on this iPhone could open the link. Scan the QR code or type the key instead."
+                        }
+                    }
+                } label: {
+                    Label("Add to my authenticator app", systemImage: "key.viewfinder")
+                }
+                .accessibilityIdentifier("addToAuthenticatorButton")
+            }
+            if let qrImage {
+                Image(uiImage: qrImage)
+                    .interpolation(.none)
+                    .resizable()
+                    .scaledToFit()
+                    .frame(width: 200, height: 200)
+                    .padding(12)
+                    .background(Color.white, in: RoundedRectangle(cornerRadius: 12))
+                    .frame(maxWidth: .infinity)
+                    .privacySensitive()
+                    .accessibilityLabel("QR code for your authenticator app")
+            }
+            VStack(alignment: .leading, spacing: 6) {
+                Text("Or type this key")
+                    .font(.caption)
+                    .foregroundStyle(Brand.secondaryText)
+                HStack {
+                    Text(setup.keySpaced?.nilIfBlank ?? setup.key)
+                        .font(.body.monospaced())
+                        .textSelection(.enabled)
+                        .privacySensitive()
+                    Spacer(minLength: 8)
+                    Button(keyCopied ? "Copied" : "Copy", systemImage: keyCopied ? "checkmark" : "doc.on.doc") {
+                        Self.copySecret(setup.key)
+                        keyCopied = true
+                    }
+                    .labelStyle(.titleAndIcon)
+                    .buttonStyle(.bordered)
+                    .tint(Brand.tint)
+                    .controlSize(.small)
+                    .accessibilityIdentifier("copyTwoStepKeyButton")
+                }
+            }
+        } header: {
+            Text("1. Add Contractorology to your authenticator app")
+        } footer: {
+            Text("The QR code can be scanned from another device.")
+        }
+        .brandRow()
+
+        Section {
+            codeField(prompt: "6 digit code")
+            actionButton("Turn On", role: nil, enabled: codeIsReady) { await confirm() }
+        } header: {
+            Text("2. Enter the code it shows")
+        } footer: {
+            Text("After this, you'll get backup codes for when you don't have your authenticator app.")
+        }
+        .brandRow()
+    }
+
+    private func codeField(prompt: String) -> some View {
+        TextField(prompt, text: $code)
+            .textContentType(.oneTimeCode)
+            .keyboardType(mode == .turnOn ? .numberPad : .asciiCapable)
+            .textInputAutocapitalization(.never)
+            .autocorrectionDisabled()
+            .font(.body.monospaced())
+            .accessibilityIdentifier("twoStepCodeField")
+    }
+
+    private func actionButton(_ title: String, role: ButtonRole?, enabled: Bool,
+                              action: @escaping () async -> Void) -> some View {
+        Button(role: role) {
+            Task { await action() }
+        } label: {
+            HStack {
+                Text(title)
+                if working { Spacer(); ProgressView() }
+            }
+        }
+        .disabled(!enabled || working)
+        .accessibilityIdentifier("twoStepActionButton")
+    }
+
+    // MARK: Calls (online only)
+
+    private func start() async {
+        await run {
+            let result = try await session.api.startTwoStep(currentPassword: password)
+            password = ""
+            setup = result
+            qrImage = result.otpauthUrl.flatMap(Self.qrCode)
+        }
+    }
+
+    private func confirm() async {
+        await run {
+            let codes = try await session.api.confirmTwoStep(code: code.filter { !$0.isWhitespace })
+            await showCodes(codes)
+        }
+    }
+
+    private func makeNewCodes() async {
+        await run {
+            let codes = try await session.api.newBackupCodes(currentPassword: password, code: code)
+            await showCodes(codes)
+        }
+    }
+
+    private func turnOff() async {
+        await run {
+            try await session.api.disableTwoStep(currentPassword: password, code: code)
+            close()
+        }
+    }
+
+    private func run(_ work: () async throws -> Void) async {
+        working = true
+        defer { working = false }
+        do {
+            try await work()
+        } catch {
+            errorMessage = userMessage(for: error)
+        }
+    }
+
+    /// Forgets everything typed, then swaps the form for the codes. The fields are emptied a moment before
+    /// they go away: removing a filled password field next to a code field makes iOS offer to save the
+    /// password (with the code as the user name), and that prompt covers the codes.
+    private func showCodes(_ codes: [String]) async {
+        password = ""
+        code = ""
+        setup = nil
+        qrImage = nil
+        try? await Task.sleep(for: .milliseconds(100))
+        backupCodes = codes
+    }
+
+    private func close() {
+        password = ""
+        code = ""
+        setup = nil
+        qrImage = nil
+        backupCodes = nil
+        dismiss()
+    }
+
+    // MARK: Helpers
+
+    /// Copies a key or the backup codes to this iPhone only (not other devices through Universal Clipboard),
+    /// and clears them from the clipboard after 10 minutes.
+    static func copySecret(_ text: String) {
+        UIPasteboard.general.setItems([[UIPasteboard.typeAutomatic: text]], options: [
+            .localOnly: true,
+            .expirationDate: Date.now.addingTimeInterval(10 * 60),
+        ])
+    }
+
+    /// A QR code for the authenticator link, made on the device with Core Image.
+    static func qrCode(_ text: String) -> UIImage? {
+        let filter = CIFilter.qrCodeGenerator()
+        filter.message = Data(text.utf8)
+        filter.correctionLevel = "M"
+        guard let output = filter.outputImage?.transformed(by: CGAffineTransform(scaleX: 10, y: 10)),
+              let image = CIContext().createCGImage(output, from: output.extent) else { return nil }
+        return UIImage(cgImage: image)
+    }
+}
+
+/// The backup codes, shown once. Copy and Share, and "I saved these" to close.
+private struct BackupCodesView: View {
+    let codes: [String]
+    let onDone: () -> Void
+
+    @State private var copied = false
+
+    private var allCodes: String { codes.joined(separator: "\n") }
+
+    var body: some View {
+        List {
+            Section {
+                Label("Save these somewhere safe, like your password manager. Each one works once, and they won't be shown again.",
+                      systemImage: "exclamationmark.triangle.fill")
+                    .font(.subheadline)
+                    .foregroundStyle(.orange)
+            }
+            .brandRow()
+
+            Section {
+                ForEach(Array(codes.enumerated()), id: \.offset) { _, code in
+                    Text(code)
+                        .font(.body.monospaced())
+                        .textSelection(.enabled)
+                        .privacySensitive()
+                }
+            } header: {
+                Text("\(codes.count) backup codes")
+            } footer: {
+                Text("Use one in place of an authenticator code when you log in.")
+            }
+            .brandRow()
+
+            Section {
+                Button(copied ? "Copied" : "Copy all", systemImage: copied ? "checkmark" : "doc.on.doc") {
+                    TwoStepSheet.copySecret(allCodes)
+                    copied = true
+                }
+                .accessibilityIdentifier("copyBackupCodesButton")
+                ShareLink(item: allCodes) {
+                    Label("Share", systemImage: "square.and.arrow.up")
+                }
+                .accessibilityIdentifier("shareBackupCodesButton")
+            }
+            .brandRow()
+
+            Section {
+                Button("I saved these", action: onDone)
+                    .buttonStyle(LimeButtonStyle())
+                    .accessibilityIdentifier("savedBackupCodesButton")
+            }
+            .listRowBackground(Color.clear)
+            .listRowInsets(EdgeInsets(top: 6, leading: 0, bottom: 6, trailing: 0))
+        }
+        .listStyle(.insetGrouped)
+        .brandListBackground()
     }
 }
 #endif
