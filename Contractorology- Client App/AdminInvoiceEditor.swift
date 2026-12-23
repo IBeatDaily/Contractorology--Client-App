@@ -636,10 +636,8 @@ struct InvoiceEditorForm: View {
                     draft.adjustments.removeAll { $0.id == adjustment.id }
                 }
             }
-            Button("Add setup fee discount") { addAdjustment(setup: true) }
-                .accessibilityIdentifier("addSetupDiscountButton")
-            Button("Add other adjustment") { addAdjustment(setup: false) }
-            Text("Setup fee discounts are entered as positive numbers and subtract automatically. For any other credit, enter a negative number. A day you cancelled is credited by its day type, so it doesn't need an adjustment.")
+            Button("Add adjustment") { addAdjustment() }
+            Text("For a credit, enter a negative number. A day you cancelled is credited by its day type, so it doesn't need an adjustment.")
                 .font(.caption)
                 .foregroundStyle(Brand.secondaryText)
         }
@@ -783,8 +781,8 @@ struct InvoiceEditorForm: View {
         }
     }
 
-    private func addAdjustment(setup: Bool) {
-        draft.adjustments.append(WeeklyAdjustment(title: setup ? WeeklyAdjustment.setupTitle : "", isSetupDiscount: setup))
+    private func addAdjustment() {
+        draft.adjustments.append(WeeklyAdjustment(title: ""))
     }
 
     // MARK: Mileage
@@ -981,10 +979,10 @@ private struct AdjustmentRow: View {
                 .accessibilityLabel("Delete adjustment")
             }
             HStack {
-                TextField(adjustment.isSetupDiscount ? "Discount amount" : "Amount", value: $adjustment.amount, format: .number)
-                    .keyboardType(adjustment.isSetupDiscount ? .decimalPad : .numbersAndPunctuation)
+                TextField("Amount", value: $adjustment.amount, format: .number)
+                    .keyboardType(.numbersAndPunctuation)
                 Spacer()
-                Text(Fmt.money(adjustment.signedAmount)).bold()
+                Text(Fmt.money(adjustment.amount)).bold()
             }
         }
         .padding(.vertical, 4)

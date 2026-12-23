@@ -120,7 +120,7 @@ nonisolated enum OutboxAction: Codable, Sendable {
     case expenseReceiptDelete(OutboxExpenseTarget)
     case expenseDelete(OutboxExpenseTarget)
     case expenseRestore(OutboxExpenseTarget)
-    /// `PATCH /admin/app-settings` (rates, setup fee balance) and `PATCH /admin/invoice-settings` (business).
+    /// `PATCH /admin/app-settings` (rates) and `PATCH /admin/invoice-settings` (business).
     case appSettings(Data)
     case invoiceSettings(Data)
 
@@ -262,7 +262,7 @@ nonisolated struct OutboxItem: Codable, Identifiable, Sendable {
         case .expenseRestore(let target):
             return "Undo delete: \(target.label)"
         case .appSettings:
-            return "Rates and setup fee"
+            return "Rates"
         case .invoiceSettings:
             return "Business details"
         }

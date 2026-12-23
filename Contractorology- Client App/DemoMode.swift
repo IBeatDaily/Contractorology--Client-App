@@ -299,7 +299,6 @@ enum DemoMode {
                 WeeklyDay(date: PortalDay.addingDays(offset, to: monday), miles: 290 + offset * 9,
                           reference: offset == 2 ? "PO 4471" : "")
             }
-            draft.adjustments = index == 0 ? [WeeklyAdjustment(title: WeeklyAdjustment.setupTitle, amount: 100, isSetupDiscount: true)] : []
             var invoice = draft.createBody(.standard, clientEmail: nil)
             invoice["id"] = "demo-inv-\(index)"
             invoice["number"] = 1008 - index

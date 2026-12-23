@@ -368,13 +368,6 @@ final class InvoiceStore {
         }
     }
 
-    // MARK: - Setup fee
-
-    /// Setup fee discount lines on every invoice that isn't void.
-    var setupDiscountsOnInvoices: Double {
-        invoices.filter { $0.statusKind != .void }.reduce(0) { $0 + $1.setupDiscountTotal }
-    }
-
     // MARK: - Internals
 
     private func upsert(_ invoice: Invoice) {

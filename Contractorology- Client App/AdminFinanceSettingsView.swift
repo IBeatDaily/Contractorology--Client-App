@@ -25,7 +25,6 @@ struct FinanceSettingsView: View {
         var daily = 0.0
         var includedMiles = 0
         var extraPerMile = 0.0
-        var setupFee = 0.0
         var rates: [EditableRate] = []
 
         /// Same edits, ignoring the rates' ids.
@@ -93,7 +92,6 @@ struct FinanceSettingsView: View {
                         .keyboardType(.numberPad)
                 }
                 moneyRow("Each extra mile", value: $draft.extraPerMile)
-                moneyRow("Setup fee", value: $draft.setupFee)
             } header: {
                 Text("Contract Rates")
             } footer: {
@@ -186,8 +184,7 @@ struct FinanceSettingsView: View {
             email: business.email ?? "",
             daily: rate.daily,
             includedMiles: rate.includedMiles,
-            extraPerMile: rate.extraPerMile,
-            setupFee: rate.setupFee
+            extraPerMile: rate.extraPerMile
         )
         fresh.rates = settings.mileageRates.map {
             EditableRate(start: PortalDay.date($0.start) ?? .now, centsPerMile: $0.centsPerMile)
@@ -216,7 +213,6 @@ struct FinanceSettingsView: View {
         if draft.daily != saved.daily { dayRate["daily"] = max(0, draft.daily) }
         if draft.includedMiles != saved.includedMiles { dayRate["included_miles"] = max(0, draft.includedMiles) }
         if draft.extraPerMile != saved.extraPerMile { dayRate["extra_per_mile"] = max(0, draft.extraPerMile) }
-        if draft.setupFee != saved.setupFee { dayRate["setup_fee"] = max(0, draft.setupFee) }
         if !dayRate.isEmpty { app["day_rate"] = dayRate }
         let rates = draft.rateValues
         if rates != saved.rateValues {

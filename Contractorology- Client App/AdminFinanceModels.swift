@@ -39,20 +39,19 @@ nonisolated struct DayRate: Codable, Hashable, Sendable {
     var daily: Double
     var includedMiles: Int
     var extraPerMile: Double
-    var setupFee: Double
 
     /// The service agreement's rates, used until the portal's settings have loaded once.
-    static let standard = DayRate(daily: 450, includedMiles: 300, extraPerMile: 1.5, setupFee: 2000)
+    static let standard = DayRate(daily: 450, includedMiles: 300, extraPerMile: 1.5)
 
+    /// The portal also still sends `setup_fee`; it isn't used any more, so it isn't read.
     private enum CodingKeys: String, CodingKey {
-        case daily, includedMiles, extraPerMile, setupFee
+        case daily, includedMiles, extraPerMile
     }
 
-    init(daily: Double, includedMiles: Int, extraPerMile: Double, setupFee: Double) {
+    init(daily: Double, includedMiles: Int, extraPerMile: Double) {
         self.daily = daily
         self.includedMiles = includedMiles
         self.extraPerMile = extraPerMile
-        self.setupFee = setupFee
     }
 
     init(from decoder: Decoder) throws {
@@ -68,7 +67,6 @@ nonisolated struct DayRate: Codable, Hashable, Sendable {
             includedMiles = standard.includedMiles
         }
         extraPerMile = (try? c.decodeIfPresent(Double.self, forKey: .extraPerMile)) ?? standard.extraPerMile
-        setupFee = (try? c.decodeIfPresent(Double.self, forKey: .setupFee)) ?? standard.setupFee
     }
 }
 
@@ -91,10 +89,10 @@ nonisolated struct BusinessInfo: Codable, Hashable, Sendable {
     )
 }
 
+/// The portal also still sends `setup_fee_adjustment`; it isn't used any more, so it isn't read.
 nonisolated struct AppSettings: Codable, Hashable, Sendable {
     var mileageRates: [MileageRateSetting]?
     var dayRate: DayRate?
-    var setupFeeAdjustment: Double?
     var business: BusinessInfo?
     var categories: [String]?
 }

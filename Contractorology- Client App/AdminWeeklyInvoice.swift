@@ -166,16 +166,15 @@ nonisolated struct WeeklyDay: Identifiable, Hashable, Sendable {
 }
 
 nonisolated struct WeeklyAdjustment: Identifiable, Hashable, Sendable {
-    static let setupTitle = "Discount applied to first time setup fee"
-
     var id = UUID()
     var title: String
-    /// Setup fee discounts are typed as positive numbers and always subtract.
+    /// Signed: a credit is a negative number.
     var amount: Double = 0
-    var isSetupDiscount: Bool
 
-    var signedAmount: Double {
-        isSetupDiscount ? -abs(amount) : amount
+    /// A credit line left over from the old first time setup fee ("Discount applied to first time setup
+    /// fee"). Old invoices keep it; it is not carried into next week's copy.
+    var isOldSetupFeeCredit: Bool {
+        amount < 0 && title.localizedCaseInsensitiveContains("setup fee")
     }
 }
 
@@ -324,7 +323,7 @@ nonisolated struct InvoiceDraft: Hashable, Sendable {
 
     func total(_ rate: DayRate) -> Double {
         if let fixedLines { return fixedLines.reduce(0) { $0 + ($1.amount ?? 0) } }
-        return Self.cents(days.reduce(0) { $0 + $1.amount(rate) } + adjustments.reduce(0) { $0 + $1.signedAmount })
+        return Self.cents(days.reduce(0) { $0 + $1.amount(rate) } + adjustments.reduce(0) { $0 + $1.amount })
     }
 
     var serviceDayCount: Int { days.filter { $0.kind == .service }.count }
@@ -351,7 +350,7 @@ nonisolated struct InvoiceDraft: Hashable, Sendable {
                 amount: Self.cents(day.amount(rate))
             )
         }
-        lines += adjustments.map { InvoiceLine(description: $0.title, amount: Self.cents($0.signedAmount)) }
+        lines += adjustments.map { InvoiceLine(description: $0.title, amount: Self.cents($0.amount)) }
         return lines
     }
 
@@ -461,8 +460,8 @@ nonisolated struct InvoiceDraft: Hashable, Sendable {
                 guard abs(day.amount(rate) - amount) < 0.005 else { return nil }
                 days.append(day)
             } else {
-                let isSetup = amount < 0 && description.localizedCaseInsensitiveContains("setup fee")
-                adjustments.append(WeeklyAdjustment(title: description, amount: isSetup ? abs(amount) : amount, isSetupDiscount: isSetup))
+                // Kept exactly as signed on the invoice, so a -500 credit stays -500.
+                adjustments.append(WeeklyAdjustment(title: description, amount: amount))
             }
         }
         return (days, adjustments)
@@ -543,8 +542,9 @@ nonisolated struct InvoiceDraft: Hashable, Sendable {
             WeeklyDay(date: PortalDay.addingDays(7, to: day.date), kind: day.kind, miles: day.miles,
                       autoMiles: day.autoMiles, reference: day.reference)
         }
-        copy.adjustments = adjustments.map {
-            WeeklyAdjustment(title: $0.title, amount: $0.amount, isSetupDiscount: $0.isSetupDiscount)
+        // The setup fee is paid off, so an old setup fee credit isn't carried into the new week.
+        copy.adjustments = adjustments.filter { !$0.isOldSetupFeeCredit }.map {
+            WeeklyAdjustment(title: $0.title, amount: $0.amount)
         }
         return copy
     }
@@ -580,15 +580,6 @@ extension Invoice {
 
     var totalMiles: Int {
         Int((lines ?? []).reduce(0) { $0 + ($1.miles ?? 0) }.rounded())
-    }
-
-    /// The positive amount of the setup fee discount lines.
-    var setupDiscountTotal: Double {
-        (lines ?? []).reduce(0) { sum, line in
-            let amount = line.amount ?? 0
-            guard amount < 0, (line.description ?? "").localizedCaseInsensitiveContains("setup fee") else { return sum }
-            return sum + abs(amount)
-        }
     }
 
     /// The order references typed on the days, for search.

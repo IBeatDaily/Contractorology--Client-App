@@ -1,7 +1,7 @@
 #if ADMIN
 // Admin build only (the "Contractorology Admin" scheme). Not compiled into the customer app.
 // Settings that used to live on each device in the invoice app, now on the portal:
-// GET/PATCH /admin/app-settings (day rate, mileage rates, setup fee adjustment) and
+// GET/PATCH /admin/app-settings (day rate, mileage rates) and
 // GET/PATCH /admin/invoice-settings (the business printed on invoices). Cached on the phone; changes go
 // through the Outbox and show right away.
 
@@ -70,7 +70,6 @@ final class FinanceSettingsStore {
     }
 
     var dayRate: DayRate { app.dayRate ?? .standard }
-    var setupFeeAdjustment: Double { app.setupFeeAdjustment ?? 0 }
 
     /// The IRS rates, oldest first.
     var mileageRates: [MileageRateSetting] {
@@ -107,8 +106,8 @@ final class FinanceSettingsStore {
 
     // MARK: - Changes (through the outbox)
 
-    /// `PATCH /admin/app-settings` with any of `mileage_rates` (the whole list), `day_rate` (any of its
-    /// fields) and `setup_fee_adjustment`. Folded into a waiting change when there is one.
+    /// `PATCH /admin/app-settings` with `mileage_rates` (the whole list) and/or `day_rate` (any of its
+    /// fields). Folded into a waiting change when there is one.
     func updateApp(_ body: JSONBody) {
         queue(body, settings: true)
     }

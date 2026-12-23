@@ -1,8 +1,7 @@
 #if ADMIN
 // Admin build only (the "Contractorology Admin" scheme). Not compiled into the customer app.
 // The Invoices tab, merged with the invoice app's list and dashboard: Outstanding and Collected, the
-// setup fee balance, the All / Drafts / Unpaid / Paid filter, the client filter, search, status badges and
-// the row actions. Invoices come from the portal (InvoiceStore); every change goes through the Outbox.
+// All / Drafts / Unpaid / Paid filter, the client filter, search, status badges and the row actions. Invoices come from the portal (InvoiceStore); every change goes through the Outbox.
 
 import PDFKit
 import SwiftUI
@@ -76,7 +75,6 @@ struct InvoicesView: View {
     /// Nil shows every client.
     @State private var clientFilter: String?
     @State private var search = ""
-    @State private var showingSetupEditor = false
     @State private var toVoid: Invoice?
     @State private var toDelete: Invoice?
     /// The last deleted draft, kept briefly so the delete can be undone.
@@ -101,8 +99,6 @@ struct InvoicesView: View {
         let clientGroups = clientFilter == nil ? groups : InvoiceGroups(clientInvoices)
         let shown = filtered(clientInvoices, clientGroups)
         let reminders = OverdueReminders.items(for: groups.sent)
-        let setupApplied = store.setupDiscountsOnInvoices + settings.setupFeeAdjustment
-        let setupFee = settings.dayRate.setupFee
 
         List {
             Section {
@@ -110,10 +106,7 @@ struct InvoicesView: View {
                     unpaidTotal: groups.unpaidTotal,
                     overdueCount: groups.overdueCount,
                     overdueTotal: groups.overdueTotal,
-                    paidTotal: groups.paidTotal,
-                    setupFee: setupFee,
-                    setupApplied: setupApplied,
-                    onEditSetup: { showingSetupEditor = true }
+                    paidTotal: groups.paidTotal
                 )
                 .listRowInsets(EdgeInsets(top: 6, leading: 14, bottom: 10, trailing: 14))
                 .listRowBackground(Color.clear)
@@ -213,14 +206,6 @@ struct InvoicesView: View {
             }
         }
         .animation(.default, value: recentlyDeleted == nil)
-        .sheet(isPresented: $showingSetupEditor) {
-            SetupFeeBalanceEditor(setupFee: setupFee, currentRemaining: max(0, setupFee - setupApplied)) { remaining in
-                // The adjustment that makes the balance match what's really still owed.
-                let adjustment = InvoiceDraft.cents(setupFee - store.setupDiscountsOnInvoices - remaining)
-                settings.updateApp(["setup_fee_adjustment": adjustment])
-                showingSetupEditor = false
-            }
-        }
         .confirmationDialog(
             "Delete this invoice?",
             isPresented: Binding(get: { toDelete != nil }, set: { if !$0 { toDelete = nil } }),
@@ -390,26 +375,18 @@ private struct FinancialDashboardCard: View {
     let overdueCount: Int
     let overdueTotal: Double
     let paidTotal: Double
-    let setupFee: Double
-    let setupApplied: Double
-    let onEditSetup: () -> Void
 
     @State private var cardWidth: CGFloat = 400
     /// Narrower than this, the two tiles stack instead of sharing a row.
     private static let sideBySideMinWidth: CGFloat = 290
 
-    private var setupRemaining: Double { max(0, setupFee - setupApplied) }
-
     var body: some View {
         let tileLayout = cardWidth < Self.sideBySideMinWidth
             ? AnyLayout(VStackLayout(spacing: 10))
             : AnyLayout(HStackLayout(alignment: .top, spacing: 10))
-        VStack(spacing: 12) {
-            tileLayout {
-                outstandingTile
-                collectedTile
-            }
-            setupFeeCard
+        tileLayout {
+            outstandingTile
+            collectedTile
         }
         .frame(maxWidth: .infinity)
         .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { cardWidth = $0 }
@@ -471,88 +448,6 @@ private struct FinancialDashboardCard: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(Brand.card, in: RoundedRectangle(cornerRadius: 14))
         .accessibilityElement(children: .combine)
-    }
-
-    private var setupFeeCard: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack {
-                VStack(alignment: .leading, spacing: 2) {
-                    singleLine(Text("SETUP FEE BALANCE"))
-                        .font(.caption2.weight(.bold))
-                        .tracking(1)
-                        .foregroundStyle(Brand.secondaryText)
-                    singleLine(Text("\(Fmt.money(setupRemaining)) remaining"))
-                        .font(.subheadline.weight(.semibold))
-                        .monospacedDigit()
-                        .foregroundStyle(Brand.ink)
-                }
-                Spacer(minLength: 8)
-                Button("Edit", systemImage: "pencil", action: onEditSetup)
-                    .labelStyle(.titleAndIcon)
-                    .font(.caption.weight(.semibold))
-                    .buttonStyle(.bordered)
-                    .tint(Brand.tint)
-                    .controlSize(.small)
-                    .fixedSize()
-                    .accessibilityLabel("Edit setup fee balance")
-            }
-            ProgressView(value: setupFee > 0 ? min(max(setupApplied, 0) / setupFee, 1) : 0)
-                .tint(Brand.limeDark)
-            HStack {
-                singleLine(Text("\(Fmt.money(setupApplied)) applied"))
-                Spacer(minLength: 8)
-                singleLine(Text("of \(Fmt.money(setupFee))"))
-            }
-            .font(.caption2)
-            .foregroundStyle(Brand.secondaryText)
-        }
-        .padding(12)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Brand.card, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-    }
-}
-
-/// Enter the balance still owed; the difference from the invoices is saved as the portal's
-/// `setup_fee_adjustment`.
-private struct SetupFeeBalanceEditor: View {
-    let setupFee: Double
-    let onSave: (Double) -> Void
-    @Environment(\.dismiss) private var dismiss
-    @State private var remaining: Double
-
-    init(setupFee: Double, currentRemaining: Double, onSave: @escaping (Double) -> Void) {
-        self.setupFee = setupFee
-        self.onSave = onSave
-        _remaining = State(initialValue: currentRemaining)
-    }
-
-    var body: some View {
-        NavigationStack {
-            Form {
-                Section("Setup fee") {
-                    TextField("Remaining balance", value: $remaining, format: .currency(code: "USD"))
-                        .keyboardType(.decimalPad)
-                    Text("Enter the correct amount still owed. This lets you account for payments or corrections that aren’t listed on an invoice.")
-                        .font(.caption)
-                        .foregroundStyle(Brand.secondaryText)
-                }
-                .brandRow()
-            }
-            .brandListBackground()
-            .navigationTitle("Edit Balance")
-            .navigationBarTitleDisplayMode(.inline)
-            .brandNavigationBar()
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("Cancel") { dismiss() }
-                }
-                ToolbarItem(placement: .confirmationAction) {
-                    Button("Save") { onSave(remaining) }
-                        .disabled(remaining < 0 || remaining > setupFee)
-                }
-            }
-        }
-        .presentationDetents([.medium])
     }
 }
 
