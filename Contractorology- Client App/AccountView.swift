@@ -944,7 +944,7 @@ struct TwoStepSheet: View {
     }
 
     /// A QR code for the authenticator link, made on the device with Core Image.
-    static func qrCode(_ text: String) -> UIImage? {
+    nonisolated static func qrCode(_ text: String) -> UIImage? {
         let filter = CIFilter.qrCodeGenerator()
         filter.message = Data(text.utf8)
         filter.correctionLevel = "M"

@@ -345,6 +345,11 @@ enum DemoMode {
 
     private static func invoiceResponse(method: String, parts: [String], query: [String: String?],
                                         body: JSONBody) -> (object: Any, status: Int)? {
+        // Like the portal: an invoice saved with an empty list of lines is refused.
+        if (method == "POST" || method == "PATCH"), parts.first == "invoices",
+           let lines = body["lines"] as? [Any], lines.isEmpty {
+            return (["error": "An invoice needs at least one line"], 422)
+        }
         switch (method, parts.first ?? "", parts.count) {
         case ("GET", "invoices", 1):
             return (["invoices": demoInvoices, "server_time": APIClient.isoString(from: .now)], 200)

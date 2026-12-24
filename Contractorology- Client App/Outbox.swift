@@ -478,6 +478,31 @@ final class Outbox {
         return true
     }
 
+    /// Replaces a refused item's change with a newer one in the same place in the queue, and takes the
+    /// `absorbed` items (later changes already merged into `action`) out of the queue. The refusal is
+    /// cleared and sending starts again. False when the item isn't refused any more, or it or any absorbed
+    /// item is being sent right now or is gone; nothing is changed then.
+    @discardableResult
+    func replaceRefused(_ id: UUID, with action: OutboxAction, absorbing absorbed: [UUID]) -> Bool {
+        guard id != sendingID, !absorbed.contains(where: { $0 == sendingID }),
+              let index = items.firstIndex(where: { $0.id == id }), items[index].isBlocked,
+              absorbed.allSatisfy({ later in items.contains { $0.id == later } }) else {
+            return false
+        }
+        items[index].action = action
+        items[index].isBlocked = false
+        items[index].lastError = nil
+        items[index].errorStatus = nil
+        items.removeAll { absorbed.contains($0.id) }
+        save()
+        // Anyone waiting on an absorbed change learns it's still on its way (now inside the refused item).
+        for later in absorbed {
+            waiters.removeValue(forKey: later)?.resume(returning: .queued)
+        }
+        process()
+        return true
+    }
+
     /// The item is being sent right now (it can't be changed or discarded).
     func isSending(_ id: UUID) -> Bool { sendingID == id }
 

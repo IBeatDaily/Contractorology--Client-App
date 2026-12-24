@@ -140,6 +140,10 @@ struct InvoiceEditorForm: View {
     @State private var showPayLinkCopied = false
     /// Reloads the invoice once a switched-on pay link reaches the portal (a newer switch cancels it).
     @State private var payLinkTask: Task<Void, Never>?
+    /// The date for "Add this day".
+    @State private var singleDay = Calendar.current.startOfDay(for: .now)
+    @State private var confirmingLeaveUnsaved = false
+    @Environment(\.dismiss) private var dismiss
 
     init(initial: InvoiceDraft) {
         _draft = State(initialValue: initial)
@@ -200,9 +204,23 @@ struct InvoiceEditorForm: View {
         return mileage.odometerTripsByDay(match)
     }
 
-    private var hasToday: Bool {
-        let today = Calendar.current.startOfDay(for: .now)
-        return draft.days.contains { Calendar.current.startOfDay(for: $0.date) == today }
+    private var hasToday: Bool { hasDay(.now) }
+
+    private func hasDay(_ date: Date) -> Bool {
+        let day = Calendar.current.startOfDay(for: date)
+        return draft.days.contains { Calendar.current.startOfDay(for: $0.date) == day }
+    }
+
+    /// The portal refuses an invoice with no lines, so one with editable lines is never saved while it has
+    /// none (see `saveNow`).
+    private var hasNoLines: Bool {
+        !draft.usesFixedLines && draft.lines(rate).isEmpty
+    }
+
+    /// An invoice already handed to the outbox that now has no lines: its edits aren't being saved, and the
+    /// portal keeps its last copy until a day or adjustment is added.
+    private var isUnsavedWithoutLines: Bool {
+        baseline != nil && hasNoLines
     }
 
     // MARK: Body
@@ -210,11 +228,21 @@ struct InvoiceEditorForm: View {
     var body: some View {
         let _ = EditorTrace.event("Editor body")
         let locked = draft.isLocked
+        let unsaved = isUnsavedWithoutLines
         // Looked up once per render; the pay link switch and Copy button read this copy.
         let portalCopy = storeInvoice
         VStack(spacing: 0) {
             Form {
-                invoiceSection(locked: locked, portalCopy: portalCopy)
+                if unsaved {
+                    Section {
+                        Label("Not saved. Add at least one day or adjustment.", systemImage: "exclamationmark.triangle.fill")
+                            .foregroundStyle(Brand.danger)
+                            .accessibilityIdentifier("invoiceNotSavedNotice")
+                    }
+                    .brandRow()
+                }
+
+                invoiceSection(locked: locked, unsaved: unsaved, portalCopy: portalCopy)
 
                 billToSection
                     .disabled(locked)
@@ -241,6 +269,8 @@ struct InvoiceEditorForm: View {
                 if !draft.isNumberPending && draft.status != .void {
                     Section {
                         Button("Void Invoice", role: .destructive) { confirmingVoid = true }
+                            // Voiding saves the invoice, which can't be done while it has no lines.
+                            .disabled(unsaved)
                     } footer: {
                         Text("Invoices with a number are voided instead of deleted, so the number is never reused.")
                     }
@@ -259,11 +289,12 @@ struct InvoiceEditorForm: View {
                 await loadMileage()
             }
 
-            summaryBar
+            summaryBar(unsaved: unsaved)
         }
         .navigationTitle(draft.number.map { "Invoice #\(String($0))" } ?? "New Invoice")
         .navigationBarTitleDisplayMode(.inline)
         .brandNavigationBar()
+        .navigationBarBackButtonHidden(unsaved)
         .toolbar {
             ToolbarItemGroup(placement: .primaryAction) {
                 if !draft.usesFixedLines {
@@ -274,6 +305,23 @@ struct InvoiceEditorForm: View {
                     }
                 }
                 Button("Preview and PDF", systemImage: "doc.richtext") { openPreview() }
+                    .disabled(unsaved)
+            }
+            // Leaving now keeps the portal's last copy, so ask first. The system back button (and its swipe)
+            // is swapped for this one only while that's the case.
+            if unsaved {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button("Back", systemImage: "chevron.backward") { confirmingLeaveUnsaved = true }
+                        .labelStyle(.titleAndIcon)
+                        .accessibilityIdentifier("invoiceUnsavedBackButton")
+                        // Attached here so it points at the Back button. Tapping outside keeps editing.
+                        .confirmationDialog("Leave without saving?", isPresented: $confirmingLeaveUnsaved, titleVisibility: .visible) {
+                            Button("Leave Without Saving", role: .destructive) { dismiss() }
+                            Button("Keep Editing", role: .cancel) {}
+                        } message: {
+                            Text("This invoice has no days or adjustments, so your latest changes can't be saved. The portal keeps its last saved copy.")
+                        }
+                }
             }
             // Number pads have no return key, so give them a way to close.
             ToolbarItemGroup(placement: .keyboard) {
@@ -332,7 +380,7 @@ struct InvoiceEditorForm: View {
     // MARK: Sections
 
     @ViewBuilder
-    private func invoiceSection(locked: Bool, portalCopy: Invoice?) -> some View {
+    private func invoiceSection(locked: Bool, unsaved: Bool, portalCopy: Invoice?) -> some View {
         Section("Invoice") {
             if draft.status == .void {
                 Label("This invoice is void. It keeps its number and doesn't count as income.", systemImage: "xmark.circle")
@@ -344,6 +392,8 @@ struct InvoiceEditorForm: View {
                     Text("Paid").tag(InvoiceStatus.paid)
                 }
                 .pickerStyle(.segmented)
+                // Marking sent or paid saves the invoice, which can't be done while it has no lines.
+                .disabled(unsaved)
                 if locked {
                     Text("This invoice is \(draft.status.label.lowercased()), so its days and amounts are locked.")
                         .font(.caption)
@@ -586,6 +636,11 @@ struct InvoiceEditorForm: View {
             Button("Add today, \(Self.dayText(.now))") { addToday() }
                 .disabled(hasToday)
 
+            DatePicker("Day", selection: $singleDay, displayedComponents: .date)
+            Button("Add this day") { addSingleDay() }
+                .disabled(hasDay(singleDay))
+                .accessibilityIdentifier("addSingleDayButton")
+
             DatePicker("From", selection: fromBinding, displayedComponents: .date)
             DatePicker("To", selection: toBinding, displayedComponents: .date)
             Toggle("Work days only (skip weekends)", isOn: $skipWeekends)
@@ -663,7 +718,7 @@ struct InvoiceEditorForm: View {
     }
 
     /// Pinned bottom summary bar.
-    private var summaryBar: some View {
+    private func summaryBar(unsaved: Bool) -> some View {
         VStack(spacing: 0) {
             Divider()
             HStack(alignment: .center) {
@@ -704,8 +759,10 @@ struct InvoiceEditorForm: View {
                         .fixedSize()
                 }
                 .buttonStyle(.borderedProminent)
-                .tint(Brand.primaryFill)
-                .foregroundStyle(Brand.primaryText)
+                // Greyed out (not hidden) while there's nothing to preview.
+                .tint(unsaved ? Brand.secondaryText.opacity(0.25) : Brand.primaryFill)
+                .foregroundStyle(unsaved ? Brand.secondaryText : Brand.primaryText)
+                .disabled(unsaved)
                 .accessibilityIdentifier("previewInvoiceButton")
             }
             .padding(.horizontal, 16)
@@ -747,6 +804,16 @@ struct InvoiceEditorForm: View {
     private func addToday() {
         guard !hasToday else { return }
         draft.days.append(WeeklyDay(date: Calendar.current.startOfDay(for: .now)))
+    }
+
+    /// Adds just the picked date (weekends and future dates too), keeping every day already there. A saved
+    /// From/To that doesn't include it is widened just enough to.
+    private func addSingleDay() {
+        let day = Calendar.current.startOfDay(for: singleDay)
+        guard !hasDay(day) else { return }
+        draft.days.append(WeeklyDay(date: day))
+        if let start = draft.periodStart, day < start { draft.periodStart = day }
+        if let end = draft.periodEnd, day > end { draft.periodEnd = day }
     }
 
     private func addWorkWeek(offsetWeeks: Int) {
@@ -832,13 +899,15 @@ struct InvoiceEditorForm: View {
         }
     }
 
-    /// Hands the changes to the outbox. A new invoice is created once it has a line (the portal needs one).
+    /// Hands the changes to the outbox. The portal refuses an invoice with no lines, so while a new or
+    /// existing invoice has none nothing is queued and the baseline stays put; the next save after a line is
+    /// added sends everything changed since the last one.
     private func saveNow() {
         let trace = EditorTrace.begin("Editor saveNow")
         defer { EditorTrace.end(trace) }
         adoptServerID()
         guard draft != baseline else { return }
-        if baseline == nil && draft.lines(rate).isEmpty { return }
+        if hasNoLines { return }
         store.save(draft, baseline: baseline, rate: rate, clientEmail: currentClient?.billingEmail)
         baseline = draft
     }

@@ -311,6 +311,9 @@ final class InvoiceStore {
         queuePatch(body, invoiceID: id, clientRef: invoice.clientRef, label: Self.label(invoice.number))
     }
 
+    /// Keys that send or charge an invoice. A refused edit carrying any of them is never resent on its own.
+    private static let sendingKeys: Set<String> = ["status", "sent_to", "paid_at", "paid_amount"]
+
     /// Queues a PATCH, folding it into a waiting edit of the same invoice when that's the last thing
     /// queued for it, so a burst of edits goes as one request.
     private func queuePatch(_ body: JSONBody, invoiceID: String?, clientRef: String?, label: String) {
@@ -323,6 +326,7 @@ final class InvoiceStore {
             default: false
             }
         }
+        if replaceRefusedEdit(in: forThisInvoice, with: body, invoiceID: invoiceID) { return }
         if let last = forThisInvoice.last, case .invoicePatch(var patch) = last.action, !last.isBlocked {
             patch.body = JSONData.merge(patch.body, body)
             patch.invoiceID = patch.invoiceID ?? invoiceID
@@ -330,6 +334,33 @@ final class InvoiceStore {
         }
         let patch = OutboxInvoicePatch(invoiceID: invoiceID, clientRef: clientRef, body: JSONData.encode(body), label: label)
         outbox.enqueue(.invoicePatch(patch), deliveryID: nil, deliveryTitle: nil)
+    }
+
+    /// A newer edit replaces this invoice's refused edit (for example one the portal turned down for having
+    /// no lines), so the invoices lane isn't stuck behind it. The refused edit, any later edits of the same
+    /// invoice still waiting behind it, and the new one become one item in the refused one's place, newer
+    /// values winning. Not done when the refused edit sends or charges the invoice (status, sent_to, paid_at,
+    /// paid_amount): that stays refused until Try again or Discard. False when nothing was changed.
+    /// `items` holds only this invoice's outbox items, oldest first.
+    private func replaceRefusedEdit(in items: [OutboxItem], with body: JSONBody, invoiceID: String?) -> Bool {
+        let outbox = Outbox.shared
+        guard let refusedIndex = items.firstIndex(where: \.isBlocked),
+              case .invoicePatch(var patch) = items[refusedIndex].action,
+              !outbox.isSending(items[refusedIndex].id),
+              Self.sendingKeys.isDisjoint(with: JSONData.decode(patch.body).keys) else { return false }
+        var absorbed: [UUID] = []
+        for later in items[(refusedIndex + 1)...] {
+            // Only waiting edits can be folded in; anything else keeps the queue as it is.
+            guard case .invoicePatch(let laterPatch) = later.action, !later.isBlocked, !outbox.isSending(later.id) else {
+                return false
+            }
+            patch.body = JSONData.merge(patch.body, JSONData.decode(laterPatch.body))
+            patch.invoiceID = patch.invoiceID ?? laterPatch.invoiceID
+            absorbed.append(later.id)
+        }
+        patch.body = JSONData.merge(patch.body, body)
+        patch.invoiceID = patch.invoiceID ?? invoiceID
+        return outbox.replaceRefused(items[refusedIndex].id, with: .invoicePatch(patch), absorbing: absorbed)
     }
 
     private func createItem(clientRef: String) -> OutboxItem? {
