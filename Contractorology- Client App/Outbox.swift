@@ -455,16 +455,6 @@ final class Outbox {
         return enqueue(.signature(action), deliveryID: deliveryID, deliveryTitle: deliveryTitle, createdAt: signedAt)
     }
 
-    /// Queues a mileage save. Each one carries the whole day, so an older unsent copy of the same day
-    /// is simply replaced (unless it's being sent right now or was refused).
-    func enqueueMileage(_ upload: MileageUpload) {
-        items.removeAll { item in
-            guard case .mileage(let queued) = item.action else { return false }
-            return queued.clientId == upload.clientId && item.id != sendingID && !item.isBlocked
-        }
-        enqueue(.mileage(upload), deliveryID: nil, deliveryTitle: nil)
-    }
-
     /// Swaps a waiting item's change for a newer one (for example the latest copy of an invoice that hasn't
     /// been saved yet). False when it's being sent right now or is gone, so the caller queues a new item.
     @discardableResult
@@ -572,16 +562,6 @@ final class Outbox {
         waiters.removeValue(forKey: id)?.resume(returning: .queued)
         // The rest of that delivery's changes can go now.
         process()
-    }
-
-    /// Removes everything (logout, only after the driver confirms).
-    func discardAll() {
-        runTask?.cancel()
-        for item in items { deleteFile(of: item) }
-        items = []
-        save()
-        for waiter in waiters.values { waiter.resume(returning: .queued) }
-        waiters = [:]
     }
 
     // MARK: - Sending

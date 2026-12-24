@@ -294,11 +294,6 @@ final class InvoiceStore {
         updateFields(body, on: invoice)
     }
 
-    /// Mark paid with an amount and date.
-    func markPaid(_ invoice: Invoice, amount: Double, date: Date) {
-        updateFields(["status": "paid", "paid_amount": amount, "paid_at": APIClient.isoString(from: date)], on: invoice)
-    }
-
     /// Any change to an invoice from the list or preview.
     func updateFields(_ body: JSONBody, on invoice: Invoice) {
         if invoice.isNumberPending, let ref = invoice.clientRef, let waiting = createItem(clientRef: ref),

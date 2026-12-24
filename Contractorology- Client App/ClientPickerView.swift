@@ -157,67 +157,6 @@ struct ClientPickerSheet: View {
     }
 }
 
-// MARK: - Filter by client (Deliveries and Invoices tabs)
-
-/// Toolbar menu that filters a list to one client, using the cached client list.
-struct ClientFilterMenu: View {
-    @Binding var companyId: String?
-
-    @Environment(AppSession.self) private var session
-
-    var body: some View {
-        let store = session.clients
-        Menu {
-            Picker("Customer", selection: $companyId) {
-                Text("All customers").tag(String?.none)
-                // Keep a filtered client in the menu even if it was archived since.
-                if let id = companyId, let picked = store.client(id: id), picked.isArchived {
-                    Text(picked.name ?? "Customer").tag(Optional(picked.id))
-                }
-                ForEach(store.activeClients) { company in
-                    Text(company.name ?? "Customer").tag(Optional(company.id))
-                }
-            }
-        } label: {
-            Label("Customer", systemImage: companyId == nil
-                  ? "line.3.horizontal.decrease.circle"
-                  : "line.3.horizontal.decrease.circle.fill")
-        }
-        .accessibilityLabel("Filter by customer")
-        .accessibilityValue(store.client(id: companyId)?.name ?? "All customers")
-    }
-}
-
-/// Shows which client a list is filtered to, with a button to clear it. Hidden when not filtered.
-struct ClientFilterChip: View {
-    @Binding var companyId: String?
-
-    @Environment(AppSession.self) private var session
-
-    var body: some View {
-        if let id = companyId {
-            HStack(spacing: 6) {
-                Image(systemName: "line.3.horizontal.decrease.circle.fill")
-                    .accessibilityHidden(true)
-                Text(session.clients.client(id: id)?.name ?? "One customer")
-                    .lineLimit(1)
-                Spacer(minLength: 4)
-                Button {
-                    companyId = nil
-                } label: {
-                    Image(systemName: "xmark.circle.fill")
-                        .foregroundStyle(Brand.secondaryText)
-                }
-                .accessibilityLabel("Show all customers")
-            }
-            .font(.subheadline.weight(.semibold))
-            .foregroundStyle(Brand.ink)
-            .padding(.horizontal)
-            .padding(.bottom, 6)
-        }
-    }
-}
-
 // MARK: - Shared pieces (picker and Customers tab)
 
 /// One client: bold name, gray contact and phone, and a Day rate tag.

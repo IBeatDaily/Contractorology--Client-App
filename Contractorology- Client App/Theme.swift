@@ -223,34 +223,6 @@ struct StatusPill: View {
     }
 }
 
-#if ADMIN
-struct InvoiceStatusPill: View {
-    let invoice: Invoice
-    var today: String = Fmt.today
-
-    var body: some View {
-        let pastDue = invoice.isPastDue(today: today)
-        let (text, fill, fg, stroke): (String, Color, Color, Color) = {
-            if pastDue { return ("Past due", Brand.danger, .white, .clear) }
-            switch invoice.statusKind {
-            case .draft: return ("Draft", Color.gray.opacity(0.2), .primary, .clear)
-            case .sent: return ("Sent", Brand.steel, .white, .clear)
-            case .paid: return ("Paid", Brand.lime, Brand.navy, .clear)
-            case .void: return ("Void", .clear, Brand.danger, Brand.danger)
-            case .unknown: return ((invoice.status ?? "—").capitalized, Color.gray.opacity(0.2), .primary, .clear)
-            }
-        }()
-        Text(text)
-            .font(.caption.weight(.semibold))
-            .padding(.horizontal, 10)
-            .padding(.vertical, 4)
-            .foregroundStyle(fg)
-            .background(Capsule().fill(fill))
-            .overlay(Capsule().strokeBorder(stroke, lineWidth: 1.5))
-    }
-}
-#endif
-
 // MARK: - Loading, empty and error states
 
 struct LoadingStateView: View {

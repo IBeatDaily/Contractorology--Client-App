@@ -541,11 +541,6 @@ extension Invoice {
 
 // MARK: - Delivery edits and invoices (request and response bodies)
 
-/// `GET /deliveries` → `{ "deliveries": [...] }`
-nonisolated struct DeliveriesResponse: Decodable, Sendable {
-    let deliveries: [Delivery]
-}
-
 /// `PATCH /deliveries/{id}` with `{ "driver_notes": "..." }`, or `null` to clear them.
 nonisolated struct DriverNotesPatch: Encodable, Sendable {
     let driverNotes: String?
