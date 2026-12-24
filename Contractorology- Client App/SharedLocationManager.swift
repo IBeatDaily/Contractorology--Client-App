@@ -21,6 +21,10 @@ final class SharedLocationManager {
 
     static let shared = SharedLocationManager()
 
+    /// The `liveUpdates` configuration. `.default` uses less power than `.automotiveNavigation`
+    /// (which this was until December 2026). Change it back here if miles or the live map suffer.
+    static let liveConfiguration: CLLocationUpdate.LiveConfiguration = .default
+
     /// Only used for asking permission and reading its status; locations come from `liveUpdates`.
     private let manager = CLLocationManager()
     private var handlers: [Client: (CLLocation) -> Void] = [:]
@@ -57,7 +61,7 @@ final class SharedLocationManager {
             // after a short pause instead of leaving GPS off for the rest of the day.
             while !Task.isCancelled {
                 do {
-                    for try await update in CLLocationUpdate.liveUpdates(.automotiveNavigation) {
+                    for try await update in CLLocationUpdate.liveUpdates(Self.liveConfiguration) {
                         guard let self, !Task.isCancelled else { return }
                         self.receive(update)
                     }

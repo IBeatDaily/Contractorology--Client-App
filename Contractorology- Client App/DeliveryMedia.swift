@@ -197,7 +197,8 @@ struct ZoomablePhoto: View {
 
 // MARK: - Live tracking map
 
-/// Pickup, drop off and Brandon's truck, refreshed every 15 seconds while on screen.
+/// Pickup, drop off and Brandon's truck, refreshed every 20 seconds while on screen (the phone sends
+/// at most every 20 seconds, and `LiveMapView` uses the same interval).
 struct TrackingMapView: View {
     let deliveryId: String
 
@@ -283,7 +284,7 @@ struct TrackingMapView: View {
             }
         }
         // Only while on screen and the app is in the foreground; refreshes at once on return.
-        .livePolling(every: .seconds(15), id: deliveryId) { await load() }
+        .livePolling(every: .seconds(20), id: deliveryId) { await load() }
     }
 
     private func load() async {

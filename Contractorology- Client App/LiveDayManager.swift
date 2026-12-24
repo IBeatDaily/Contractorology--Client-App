@@ -146,11 +146,18 @@ final class LiveDayManager {
     /// Less than this from the last counted point is GPS drift.
     private let minimumStep: CLLocationDistance = 20
     private let saveInterval: TimeInterval = 60
+    /// Counted route points are kept in memory and written to disk this often (and on every `save()`:
+    /// background, End day, Switch, the cutoff, server replies), instead of opening the file per point.
+    private let pointsWriteInterval: TimeInterval = 30
     private let pointsMaxAge: TimeInterval = 7 * 86_400
     private let reminderLead: TimeInterval = 30 * 60
 
     private let api: APIClient
     private var lastSavedAt = Date.distantPast
+    /// Counted route points not written to disk yet, per segment id, oldest first. Any code that deletes a
+    /// segment's points file must drop its entry here first, or the next write would bring the file back.
+    private var unwrittenPoints: [String: [RoutePoint]] = [:]
+    private var lastPointsWriteAt = Date.now
     /// Bumped by every Start, Switch, End, Keep going, Confirm and server reply. A `GET /admin/live-day`
     /// answer is only trusted if nothing changed while it was on its way.
     private var changeCount = 0
@@ -211,8 +218,9 @@ final class LiveDayManager {
         #endif
     }
 
-    /// Logout: stop GPS (the day itself stays saved and carries on after the next login).
+    /// Logout: write the route points, stop GPS (the day itself stays saved and carries on after the next login).
     func pauseForLogout() {
+        save()
         stopTracking()
     }
 
@@ -276,6 +284,7 @@ final class LiveDayManager {
         state.segments.removeAll { $0.isOpen }
         for id in openIDs {
             state.tripIDs[id] = nil
+            unwrittenPoints[id] = nil
             try? FileManager.default.removeItem(at: Self.pointsFile(id))
         }
         wantsEndDay = false
@@ -391,6 +400,7 @@ final class LiveDayManager {
             let id = state.segments[index].id
             state.segments[index].meters = 0
             state.segments[index].lastPoint = nil
+            unwrittenPoints[id] = nil
             try? FileManager.default.removeItem(at: Self.pointsFile(id))
         }
         save()
@@ -442,6 +452,9 @@ final class LiveDayManager {
         if let error { return .failure(MessageError(error.localizedDescription)) }
         lastEndOdometer = odometer
         cancelReminder()
+        #if DEBUG
+        GPSDebugStats.log()
+        #endif
         return .success(open.id)
     }
 
@@ -470,6 +483,7 @@ final class LiveDayManager {
             date: Fmt.pacificYMD(segment.startedAt), miles: Self.roundTenth(miles), gpsMiles: segment.gpsMiles)
         Outbox.shared.enqueue(.mileageConfirm(action), deliveryID: nil, deliveryTitle: nil)
         state.segments.removeAll { $0.id == segmentID }
+        unwrittenPoints[segmentID] = nil
         try? FileManager.default.removeItem(at: Self.pointsFile(segmentID))
         save()
     }
@@ -602,8 +616,13 @@ final class LiveDayManager {
         if checkCutoff() { return }
         guard isSharingLocation, let index = state.segments.lastIndex(where: \.isOpen) else { return }
         var segment = state.segments[index]
-        guard location.horizontalAccuracy >= 0, location.horizontalAccuracy <= worstAccuracy,
-              location.timestamp >= segment.startedAt else { return }
+        guard location.horizontalAccuracy >= 0, location.horizontalAccuracy <= worstAccuracy else {
+            #if DEBUG
+            GPSDebugStats.count(.inaccurate)
+            #endif
+            return
+        }
+        guard location.timestamp >= segment.startedAt else { return }
 
         if let last = segment.lastPoint {
             let distance = location.distance(from: last.location)
@@ -619,10 +638,12 @@ final class LiveDayManager {
                                timestamp: location.timestamp)
         segment.lastPoint = point
         state.segments[index] = segment
-        appendPoint(point, segmentID: segment.id)
+        unwrittenPoints[segment.id, default: []].append(point)
 
         if Date.now.timeIntervalSince(lastSavedAt) >= saveInterval {
             save()
+        } else if Date.now.timeIntervalSince(lastPointsWriteAt) >= pointsWriteInterval {
+            writePoints()
         }
     }
 
@@ -766,9 +787,11 @@ final class LiveDayManager {
 
     // MARK: - Disk
 
+    /// Saves the state and writes any route points still in memory.
     private func save() {
         lastSavedAt = .now
         Self.write(state, to: Self.stateFile)
+        writePoints()
     }
 
     /// Creates the folder once and keeps it out of iCloud and computer backups.
@@ -801,16 +824,29 @@ final class LiveDayManager {
 
     // MARK: - Route points (one line per point: seconds since 1970, latitude, longitude)
 
-    private func appendPoint(_ point: RoutePoint, segmentID: String) {
-        let url = Self.pointsFile(segmentID)
-        let line = Data("\(point.timestamp.timeIntervalSince1970),\(point.lat),\(point.lng)\n".utf8)
+    /// Appends the route points kept in memory to their segments' files: one file open per segment.
+    /// Points of a segment that's gone (for example a refused Start day) are dropped.
+    private func writePoints() {
+        lastPointsWriteAt = .now
+        guard !unwrittenPoints.isEmpty else { return }
+        let batches = unwrittenPoints
+        unwrittenPoints = [:]
+        for (segmentID, points) in batches where !points.isEmpty && segment(id: segmentID) != nil {
+            Self.appendPoints(points, segmentID: segmentID)
+        }
+    }
+
+    private static func appendPoints(_ points: [RoutePoint], segmentID: String) {
+        let url = pointsFile(segmentID)
+        let text = points.map { "\($0.timestamp.timeIntervalSince1970),\($0.lat),\($0.lng)\n" }.joined()
+        let data = Data(text.utf8)
         if let handle = try? FileHandle(forWritingTo: url) {
             defer { try? handle.close() }
             _ = try? handle.seekToEnd()
-            try? handle.write(contentsOf: line)
+            try? handle.write(contentsOf: data)
         } else {
-            Self.prepareFolder(Self.pointsFolder)
-            try? line.write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+            prepareFolder(pointsFolder)
+            try? data.write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
         }
     }
 

@@ -5,6 +5,7 @@
 import CoreLocation
 import Foundation
 import Observation
+import os
 
 /// Shares the phone's live location with the server (`POST /location`) while at least one delivery
 /// has `tracking: true` or a work day is running (`LiveDayManager`), so customers can follow the truck.
@@ -12,14 +13,19 @@ import Observation
 /// - Gets locations from `SharedLocationManager` (the same GPS feed the mileage counter uses), which holds
 ///   a `CLBackgroundActivitySession` so updates keep coming with the phone locked or another app open.
 ///   Stopping here never stops the mileage count.
-/// - Throttling for tracked deliveries: at most one send every 15 seconds, skips sends after moving less
-///   than 30 meters, but sends at least once a minute while moving.
-/// - While a work day is sharing: every 30 seconds or every 200 meters, whichever comes first. When the
-///   truck is parked (no new fix for 30 seconds and the last one was at walking speed or slower), the last
-///   fix is re-sent every 30 seconds so the customer's map shows Stopped instead of No signal.
+/// - At most one send every 20 seconds (`SendRules`), for both the work day and tracked deliveries.
+/// - While a work day is sharing, any new fix is sent once 20 seconds have passed.
+/// - Tracked deliveries only: skips sends after moving less than 30 meters, but sends at least once a
+///   minute while moving (crawling in traffic).
+/// - Parked during a work day: `liveUpdates` stops sending fixes while the phone is still. Once no new fix
+///   has arrived for 90 seconds (nothing pending, last send succeeded), the last fix is re-sent every
+///   2 minutes as speed 0. The server shows Stopped after 3 minutes still and No signal only after
+///   15 minutes with no location, so this keeps the customer's map on Stopped.
 /// - Offline: only the newest unsent location is kept and retried; old points are never queued.
 /// - Stops (and removes the blue pill) when nothing is tracked and no work day is sharing: the server says
 ///   `tracking_deliveries: 0`, a refresh shows no tracked deliveries, the day ends or hits its cutoff, or logout.
+/// - After a launch that resumed sharing, the server is asked whether a delivery is tracked or a day runs
+///   on this phone; if neither, sharing stops. With no signal it keeps asking and keeps sharing meanwhile.
 @Observable
 final class LocationSharing {
     static let shared = LocationSharing()
@@ -38,22 +44,16 @@ final class LocationSharing {
         location.isDenied
     }
 
-    // Throttle rules from the spec.
-    private let minimumInterval: TimeInterval = 15
-    private let minimumDistance: CLLocationDistance = 30
-    private let maximumSilenceWhileMoving: TimeInterval = 60
-    /// Speed (m/s, about 2 mph) above which the phone counts as moving.
-    private let movingSpeed: CLLocationSpeed = 1
-    // Work day rules: every 30 seconds or 200 meters, never closer together than 5 seconds.
-    private let liveDayInterval: TimeInterval = 30
-    private let liveDayDistance: CLLocationDistance = 200
-    private let liveDayMinimumGap: TimeInterval = 5
-    /// At or below this (m/s, about walking pace) the last fix counts as parked. Unknown speed (-1) counts too.
-    private let parkedSpeed: CLLocationSpeed = 2
-
     private let api: APIClient
     private var location: SharedLocationManager { .shared }
     private var retryTask: Task<Void, Never>?
+    /// After a launch that resumed sharing: asks the server whether sharing should go on.
+    private var launchCheckTask: Task<Void, Never>?
+    /// How long to wait before asking again when the launch check gets no answer (no signal).
+    private let launchCheckRetry: Duration = .seconds(30)
+    /// False after a send failed (no signal, 5xx, or a dropped 4xx) until the next one succeeds.
+    /// The parked heartbeat waits for this, so it never covers up a connection problem.
+    private var lastSendSucceeded = true
 
     /// Deliveries known to be tracked. Filled from the jobs list and from detail screen changes.
     private var trackedIDs: Set<String> = []
@@ -87,7 +87,10 @@ final class LocationSharing {
     // MARK: - Deciding when to share
 
     /// Called after the jobs list loads every active delivery: the full set of tracked deliveries.
+    /// The jobs list only calls this after the server answered, so it also settles the launch check.
     func update(trackedDeliveryIDs ids: Set<String>) {
+        launchCheckTask?.cancel()
+        launchCheckTask = nil
         trackedIDs = ids
         applyWanted()
     }
@@ -125,10 +128,48 @@ final class LocationSharing {
 
     /// From `application(_:didFinishLaunchingWithOptions:)`. If iOS relaunched the app (possibly in the
     /// background) while sharing was on, the background session must be recreated right away.
-    /// The jobs list refresh or the next server reply then confirms whether sharing should continue.
+    /// Then the server confirms whether sharing should continue (`checkAfterLaunch`), because after a launch
+    /// nothing is known to be tracked yet and, without that check, GPS could run with nothing to send.
     func resumeAfterLaunch() {
         guard UserDefaults.standard.bool(forKey: Keys.wasSharing), api.token != nil else { return }
         start()
+        checkAfterLaunch()
+    }
+
+    /// Asks the server for the active deliveries and the work day. If no delivery is tracked and this phone
+    /// isn't running a day, sharing stops. With no signal (or a server error) it tries again every
+    /// 30 seconds and keeps sharing meanwhile, so a real day never stops for lack of signal.
+    /// `LiveDayManager.resumeAfterLaunch` runs before this task does, so a day saved on this phone has already
+    /// turned `liveDayOn` on; `refresh()` only turns it off if the server says the day ended or moved.
+    private func checkAfterLaunch() {
+        launchCheckTask?.cancel()
+        let session = generation
+        launchCheckTask = Task { [weak self] in
+            while !Task.isCancelled {
+                guard let self, self.isSharing, self.generation == session, self.api.token != nil else { return }
+                do {
+                    let active = try await self.api.deliveries(status: "active", limit: 500)
+                    guard !Task.isCancelled, self.isSharing, self.generation == session else { return }
+                    // Tracked deliveries first, so a day the refresh ends doesn't stop sharing a tracked one.
+                    let tracked = active.map { Outbox.shared.overlay($0) }.filter(\.isTracking)
+                    self.trackedIDs = Set(tracked.map(\.id))
+                    await LiveDayManager.shared.refresh()
+                    guard !Task.isCancelled, self.isSharing, self.generation == session else { return }
+                    #if DEBUG
+                    print("LocationSharing: launch check found \(tracked.count) tracked, work day \(self.liveDayOn ? "on" : "off")")
+                    #endif
+                    self.launchCheckTask = nil
+                    self.applyWanted()
+                    return
+                } catch {
+                    // A 401 has already logged out (which stops sharing). Anything else: keep sharing and ask again.
+                    #if DEBUG
+                    print("LocationSharing: launch check failed, trying again: \(error)")
+                    #endif
+                }
+                try? await Task.sleep(for: self.launchCheckRetry)
+            }
+        }
     }
 
     // MARK: - Start / stop
@@ -158,6 +199,8 @@ final class LocationSharing {
         liveDayOn = false
         heartbeatTask?.cancel()
         heartbeatTask = nil
+        launchCheckTask?.cancel()
+        launchCheckTask = nil
         pending = nil
         guard isSharing || location.isRunning(for: .liveTracking) else { return }
         isSharing = false
@@ -169,12 +212,16 @@ final class LocationSharing {
         retryTask = nil
         lastSentLocation = nil
         lastAttemptAt = nil
+        lastSendSucceeded = true
         isSending = false
     }
 
     // MARK: - Sending
 
     private func handle(_ location: CLLocation) {
+        #if DEBUG
+        GPSDebugStats.count(.fix)
+        #endif
         guard isSharing, location.horizontalAccuracy >= 0 else { return }
 
         if pending != nil {
@@ -182,55 +229,44 @@ final class LocationSharing {
             pending = location
             return
         }
-        guard !isSending, shouldSend(location, now: .now) else { return }
+        guard !isSending,
+              SendRules.shouldSend(location, now: .now, liveDay: liveDayOn, tracking: !trackedIDs.isEmpty,
+                                   lastAttemptAt: lastAttemptAt, lastSentLocation: lastSentLocation,
+                                   lastSentAt: lastSentAt)
+        else { return }
         Task { await send(location) }
     }
 
-    private func shouldSend(_ location: CLLocation, now: Date) -> Bool {
-        if liveDayOn, liveDayAllows(location, now: now) { return true }
-        guard !trackedIDs.isEmpty else { return false }
-        if let lastAttemptAt, now.timeIntervalSince(lastAttemptAt) < minimumInterval {
-            return false
-        }
-        guard let lastSentLocation, let lastSentAt else { return true }
-
-        let distance = location.distance(from: lastSentLocation)
-        if distance >= minimumDistance { return true }
-
-        // Crawling in traffic: still send once a minute so the customer's map doesn't look stuck.
-        let isMoving = location.speed >= movingSpeed
-        return isMoving && now.timeIntervalSince(lastSentAt) >= maximumSilenceWhileMoving
-    }
-
-    /// Work day: 30 seconds since the last try, or 200 meters from the last sent point.
-    private func liveDayAllows(_ location: CLLocation, now: Date) -> Bool {
-        guard let lastAttemptAt else { return true }
-        let since = now.timeIntervalSince(lastAttemptAt)
-        if since < liveDayMinimumGap { return false }
-        if since >= liveDayInterval { return true }
-        guard let lastSentLocation else { return true }
-        return location.distance(from: lastSentLocation) >= liveDayDistance
-    }
-
-    /// While parked, `liveUpdates` stops delivering fixes. Re-send the last one (as of now, speed 0) every
-    /// 30 seconds so the server knows the truck is stopped, not out of signal. Only when the last fix was
-    /// slow, so a tunnel at highway speed isn't reported as stopped.
+    /// While parked, `liveUpdates` stops delivering fixes (it sends one update marked stationary, then goes
+    /// quiet until the phone moves). Once no new fix has arrived for 90 seconds, re-send the last one (as of
+    /// now, speed 0) every 2 minutes so the server knows the truck is stopped, not out of signal.
+    /// The last fix's speed isn't used: it can still show the truck slowing down. Never while a location is
+    /// waiting to be sent or after a failed send, so a dead zone isn't reported as parked.
+    /// The task sleeps until the next time a send could be due instead of waking on a fixed beat.
     private func startHeartbeat() {
         guard heartbeatTask == nil else { return }
         heartbeatTask = Task { [weak self] in
             while !Task.isCancelled {
-                try? await Task.sleep(for: .seconds(30))
-                guard let self, !Task.isCancelled, self.liveDayOn else { return }
-                guard self.pending == nil, !self.isSending,
-                      let last = SharedLocationManager.shared.lastLocation,
-                      Date.now.timeIntervalSince(last.timestamp) >= self.liveDayInterval,
-                      last.speed < self.parkedSpeed,
-                      Date.now.timeIntervalSince(self.lastAttemptAt ?? .distantPast) >= self.liveDayInterval
+                let wait = self.map { me in
+                    SendRules.heartbeatDelay(now: .now, lastFixAt: SharedLocationManager.shared.lastLocation?.timestamp,
+                                             lastAttemptAt: me.lastAttemptAt)
+                } ?? 0
+                // At least 15 seconds, so a heartbeat held back (pending, sending, last send failed) rechecks
+                // calmly instead of spinning.
+                try? await Task.sleep(for: .seconds(max(wait, 15)))
+                guard let self, !Task.isCancelled, self.liveDayOn, self.isSharing else { return }
+                guard let last = SharedLocationManager.shared.lastLocation,
+                      SendRules.heartbeatIsDue(now: .now, lastFixAt: last.timestamp, lastAttemptAt: self.lastAttemptAt,
+                                               hasPending: self.pending != nil, isSending: self.isSending,
+                                               lastSendSucceeded: self.lastSendSucceeded)
                 else { continue }
                 let still = CLLocation(
                     coordinate: last.coordinate, altitude: last.altitude,
                     horizontalAccuracy: last.horizontalAccuracy, verticalAccuracy: last.verticalAccuracy,
                     course: -1, speed: 0, timestamp: .now)
+                #if DEBUG
+                GPSDebugStats.count(.heartbeat)
+                #endif
                 await self.send(still)
             }
         }
@@ -246,7 +282,11 @@ final class LocationSharing {
             // While this phone holds the work day, every location carries its running GPS mile count.
             let report = LocationReport(location, dayGPSMiles: LiveDayManager.shared.dayGPSMilesForServer)
             let response: LocationResponse = try await api.send(.post, "/location", body: report)
+            #if DEBUG
+            GPSDebugStats.count(.uploadSent)
+            #endif
             guard session == generation else { return }
+            lastSendSucceeded = true
             lastSentLocation = location
             lastSentAt = .now
             if let pending, pending.timestamp <= location.timestamp {
@@ -265,7 +305,11 @@ final class LocationSharing {
             stop()
             LiveDayManager.shared.refusedLocation(liveDay: liveDay)
         } catch let error as APIError {
+            #if DEBUG
+            GPSDebugStats.count(.uploadFailed)
+            #endif
             guard session == generation else { return }
+            lastSendSucceeded = false
             if error.isOffline || (error.status ?? 0) >= 500 {
                 // Keep only the newest point and try again when the connection returns.
                 if (pending?.timestamp ?? .distantPast) < location.timestamp {
@@ -294,6 +338,104 @@ final class LocationSharing {
         }
     }
 }
+
+// MARK: - Send rules
+
+/// When `LocationSharing` sends, as plain functions of the current state so they can be checked without GPS.
+nonisolated enum SendRules {
+    /// Never two sends closer together than this, for the work day and tracked deliveries alike.
+    static let minimumGap: TimeInterval = 20
+    /// Tracked deliveries only: smaller moves than this aren't sent...
+    static let trackedMinimumDistance: CLLocationDistance = 30
+    /// ...unless the truck is moving (crawling in traffic) and nothing was sent for this long.
+    static let maximumSilenceWhileMoving: TimeInterval = 60
+    /// Speed (m/s, about 2 mph) above which the phone counts as moving.
+    static let movingSpeed: CLLocationSpeed = 1
+    /// No new fix for this long counts as parked (the last fix's speed can still show the truck slowing).
+    static let parkedAfter: TimeInterval = 90
+    /// While parked, the last fix is re-sent this often.
+    static let heartbeatInterval: TimeInterval = 120
+
+    /// Whether a new fix should be sent now.
+    static func shouldSend(
+        _ location: CLLocation, now: Date, liveDay: Bool, tracking: Bool,
+        lastAttemptAt: Date?, lastSentLocation: CLLocation?, lastSentAt: Date?
+    ) -> Bool {
+        guard liveDay || tracking else { return false }
+        if let lastAttemptAt, now.timeIntervalSince(lastAttemptAt) < minimumGap { return false }
+        // Work day: any new fix once 20 seconds have passed.
+        if liveDay { return true }
+        guard let lastSentLocation, let lastSentAt else { return true }
+        if location.distance(from: lastSentLocation) >= trackedMinimumDistance { return true }
+        // Crawling in traffic: still send once a minute so the customer's map doesn't look stuck.
+        return location.speed >= movingSpeed && now.timeIntervalSince(lastSentAt) >= maximumSilenceWhileMoving
+    }
+
+    /// Seconds until a parked heartbeat could be due (0 when it's due now): 90 seconds after the last fix
+    /// and 2 minutes after the last send attempt, whichever is later.
+    static func heartbeatDelay(now: Date, lastFixAt: Date?, lastAttemptAt: Date?) -> TimeInterval {
+        let sinceFix = lastFixAt.map { now.timeIntervalSince($0) } ?? .infinity
+        let sinceAttempt = lastAttemptAt.map { now.timeIntervalSince($0) } ?? .infinity
+        return max(0, parkedAfter - sinceFix, heartbeatInterval - sinceAttempt)
+    }
+
+    /// Whether to re-send the last fix as parked now.
+    static func heartbeatIsDue(
+        now: Date, lastFixAt: Date, lastAttemptAt: Date?,
+        hasPending: Bool, isSending: Bool, lastSendSucceeded: Bool
+    ) -> Bool {
+        !hasPending && !isSending && lastSendSucceeded
+            && heartbeatDelay(now: now, lastFixAt: lastFixAt, lastAttemptAt: lastAttemptAt) == 0
+    }
+}
+
+#if DEBUG
+/// Debug builds only: counts GPS fixes, fixes the mile counter skipped for accuracy worse than 25 meters,
+/// and location uploads, per Pacific day, so two days can be compared. Totals are kept in UserDefaults
+/// (so they survive relaunches) and logged at most every 5 minutes to the unified log
+/// (subsystem = bundle id, category "GPSStats"); see them in Console.app or with `log stream`.
+enum GPSDebugStats {
+    enum Event: String, CaseIterable {
+        /// A fix delivered by `liveUpdates` to location sharing.
+        case fix
+        /// A fix the mile counter skipped for accuracy worse than 25 meters (only while a day runs).
+        case inaccurate
+        /// `POST /location` accepted (including heartbeats).
+        case uploadSent
+        /// `POST /location` failed (no signal, 5xx or another error).
+        case uploadFailed
+        /// A parked heartbeat was sent.
+        case heartbeat
+    }
+
+    private static let logger = Logger(subsystem: Bundle.main.bundleIdentifier ?? "Contractorology", category: "GPSStats")
+    private static let logInterval: TimeInterval = 5 * 60
+    private static var lastLoggedAt = Date.distantPast
+
+    private static func key(_ day: String) -> String { "debug.gpsStats.\(day)" }
+
+    static func count(_ event: Event) {
+        let day = Fmt.pacificYMD(.now)
+        var counts = totals(day: day)
+        counts[event.rawValue, default: 0] += 1
+        UserDefaults.standard.set(counts, forKey: key(day))
+        if Date.now.timeIntervalSince(lastLoggedAt) >= logInterval { log(day: day) }
+    }
+
+    /// The day's totals ("2026-12-24").
+    static func totals(day: String) -> [String: Int] {
+        UserDefaults.standard.dictionary(forKey: key(day)) as? [String: Int] ?? [:]
+    }
+
+    /// Writes the day's totals to the log now (also called at End day).
+    static func log(day: String = Fmt.pacificYMD(.now)) {
+        lastLoggedAt = .now
+        let counts = totals(day: day)
+        let line = Event.allCases.map { "\($0.rawValue)=\(counts[$0.rawValue] ?? 0)" }.joined(separator: " ")
+        logger.notice("GPS \(day, privacy: .public): \(line, privacy: .public)")
+    }
+}
+#endif
 
 // MARK: - API bodies
 
