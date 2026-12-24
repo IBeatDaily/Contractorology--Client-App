@@ -80,6 +80,8 @@ struct AdminDeliveryDetailView: View {
 
     // Signature
     @State private var signatureRequest: SignatureRequest?
+    /// The proof of delivery PDF (online only).
+    @State private var showProofOfDelivery = false
 
     // Invoice
     @State private var invoiceFlow = InvoiceFlow()
@@ -159,6 +161,9 @@ struct AdminDeliveryDetailView: View {
             Button("Cancel", role: .cancel) {}
         } message: { _ in
             Text("Needs signal. The customer sees the note.")
+        }
+        .sheet(isPresented: v.$showProofOfDelivery) {
+            ProofOfDeliveryView(deliveryID: v.model.id)
         }
         .sheet(isPresented: v.$showPayment) {
             DeliveryPaymentView(model: v.model)
@@ -427,6 +432,15 @@ struct AdminDeliveryDetailView: View {
                         .map { Outbox.shared.fileURL($0.signature.fileName) }
                 ) {
                     signatureRequest = SignatureRequest(deliverAfter: false)
+                }
+                if delivery.statusKind == .delivered {
+                    Button {
+                        showProofOfDelivery = true
+                    } label: {
+                        Label("Proof of delivery", systemImage: "doc.richtext")
+                            .frame(minHeight: 44)
+                    }
+                    .accessibilityIdentifier("proofOfDeliveryButton")
                 }
             }
             .brandRow()

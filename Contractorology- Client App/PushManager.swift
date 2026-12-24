@@ -228,6 +228,8 @@ nonisolated enum NotificationTarget: Equatable, Sendable {
     case team(companyID: String?)
     /// `type` `invite_request`: that request's approve sheet.
     case inviteRequest(id: String?)
+    /// Admin build, `type` `expiration` (a license or insurance about to run out): the Today screen.
+    case today
 
     var deliveryID: String? {
         if case .delivery(let id) = self { id } else { nil }
@@ -244,6 +246,11 @@ nonisolated enum NotificationTarget: Equatable, Sendable {
         case "invite_request":
             self = .inviteRequest(id: Self.id(userInfo["request_id"]))
             return
+        #if ADMIN
+        case "expiration":
+            self = .today
+            return
+        #endif
         default:
             break
         }

@@ -167,10 +167,13 @@ struct AdminTabView: View {
     @State private var customersPath = NavigationPath()
     /// The jobs list, shared with every delivery screen so changes show in the list right away.
     @State private var jobs = JobsListModel()
+    /// The Today screen's answer (the Deliveries tab on iPhone, the top of the sidebar on the Mac).
+    @State private var today = TodayModel()
 
     var body: some View {
         layout
         .environment(jobs)
+        .environment(today)
         // Keep the cached client list and invite requests fresh: on launch and whenever the app
         // comes back to the foreground.
         .task {
@@ -181,6 +184,10 @@ struct AdminTabView: View {
         .task(id: CustomersTapKey(tapID: PushManager.shared.pendingTap?.id,
                                   isReady: session.clients.hasLoaded || session.clients.refreshError != nil)) {
             await openCustomersTap()
+        }
+        // A tapped expiration push: Today.
+        .task(id: PushManager.shared.pendingTap?.id) {
+            openTodayTap()
         }
         .sheet(isPresented: Bindable(DeviceApprovalCenter.shared).isSheetShowing) {
             DeviceApprovalSheet()
@@ -207,11 +214,12 @@ struct AdminTabView: View {
     #if targetEnvironment(macCatalyst)
     /// The Mac: a sidebar instead of the bottom tabs. Mileage and the Outbox get their own rows there.
     private enum MacSection: String, CaseIterable, Identifiable {
-        case deliveries, customers, invoices, expenses, mileage, outbox, settings
+        case today, deliveries, customers, invoices, expenses, mileage, outbox, settings
         var id: String { rawValue }
 
         var title: String {
             switch self {
+            case .today: "Today"
             case .deliveries: "Deliveries"
             case .customers: "Customers"
             case .invoices: "Invoices"
@@ -224,6 +232,7 @@ struct AdminTabView: View {
 
         var symbol: String {
             switch self {
+            case .today: "sun.max"
             case .deliveries: "shippingbox"
             case .customers: "building.2"
             case .invoices: "doc.text"
@@ -235,7 +244,9 @@ struct AdminTabView: View {
         }
     }
 
-    @State private var macSection: MacSection? = .deliveries
+    @State private var macSection: MacSection? = .today
+    /// The Today section's stack (a delivery, invoice, Mileage or Expirations opened from it).
+    @State private var todayPath = NavigationPath()
 
     private var layout: some View {
         NavigationSplitView {
@@ -249,7 +260,8 @@ struct AdminTabView: View {
             .navigationTitle("Contractorology")
             .navigationSplitViewColumnWidth(min: 190, ideal: 220, max: 280)
         } detail: {
-            switch macSection ?? .deliveries {
+            switch macSection ?? .today {
+            case .today: todayStack
             case .deliveries: deliveriesStack
             case .customers: customersStack
             case .invoices: invoicesStack
@@ -273,6 +285,29 @@ struct AdminTabView: View {
     /// A tapped notification (or the Deliveries list) asks for the Deliveries section.
     private func showDeliveries() { macSection = .deliveries }
     private func showCustomers() { macSection = .customers }
+
+    private func showToday() {
+        macSection = .today
+        todayPath = NavigationPath()
+    }
+
+    /// "N more later" on Today: the Deliveries section on Active.
+    private func showActive() {
+        jobs.filter = .active
+        macSection = .deliveries
+    }
+
+    /// The Mac's Today: its own screen at the top of the sidebar.
+    private var todayStack: some View {
+        NavigationStack(path: $todayPath) {
+            TodayList(openWorkDay: nil, showActive: showActive, showCustomers: showCustomers, isStandalone: true)
+                .navigationTitle("Today")
+                .navigationBarTitleDisplayMode(.inline)
+                .brandNavigationBar()
+                .macCommands(refresh: { Task { await today.refresh() } })
+                .appDestinations(isAdmin: true)
+        }
+    }
     #else
     private var layout: some View {
         TabView(selection: $tab) {
@@ -305,11 +340,28 @@ struct AdminTabView: View {
 
     private func showDeliveries() { tab = .deliveries }
     private func showCustomers() { tab = .customers }
+
+    /// The Deliveries tab on Today, with no search and nothing pushed.
+    private func showToday() {
+        tab = .deliveries
+        deliveriesPath = NavigationPath()
+        jobs.query = ""
+        jobs.filter = .today
+    }
     #endif
+
+    /// A tapped `expiration` push opens Today.
+    private func openTodayTap() {
+        let push = PushManager.shared
+        guard let tap = push.pendingTap, tap.target == .today else { return }
+        push.pendingTap = nil
+        showToday()
+        today.refreshSoon()
+    }
 
     private var deliveriesStack: some View {
         NavigationStack(path: $deliveriesPath) {
-            AdminJobsListView { deliveryID in
+            AdminJobsListView(onOpenCustomers: showCustomers) { deliveryID in
                 // A tapped notification: show the Deliveries tab with that delivery (or just the list).
                 showDeliveries()
                 var path = NavigationPath()
@@ -372,8 +424,8 @@ struct AdminTabView: View {
                 router.customersNotice = "That request was already handled."
             }
 
-        case .delivery, .deliveriesList:
-            // The Deliveries list opens these.
+        case .delivery, .deliveriesList, .today:
+            // The Deliveries list opens these (and Today, above).
             return
         }
     }

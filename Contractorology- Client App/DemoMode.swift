@@ -434,6 +434,15 @@ enum DemoMode {
         }
     }
 
+    private static var demoExpirations: [[String: Any]] = [
+        ["id": "exp1", "name": "Commercial insurance", "expires_on": "2027-01-23", "remind_days": 30, "notes": "Policy 4471",
+         "days_left": 30, "state": "soon", "when_text": "Expires in 30 days"],
+        ["id": "exp2", "name": "Truck registration", "expires_on": "2026-12-20", "remind_days": 14, "notes": NSNull(),
+         "days_left": -4, "state": "expired", "when_text": "Expired 4 days ago"],
+        ["id": "exp3", "name": "Business license", "expires_on": "2027-06-30", "remind_days": 60, "notes": NSNull(),
+         "days_left": 188, "state": "ok", "when_text": "Expires in 188 days"],
+    ]
+
     private static func adminResponse(method: String, path: String, query: [String: String?],
                                       body: JSONBody) -> (object: Any, status: Int)? {
         let parts = path.split(separator: "/").map(String.init)
@@ -517,7 +526,65 @@ enum DemoMode {
                 }
                 return statusOK && (companyId == nil || d["company_id"] as? String == companyId)
             }
-            return (["deliveries": list], 200)
+            // Search: digits match the PO however it's typed; other text matches title, PO or drop off.
+            let q = ((query["q"] ?? nil) ?? "").lowercased()
+            let digits = q.filter(\.isNumber)
+            let found = q.isEmpty ? list : list.filter { d in
+                let po = (d["po_number"] as? String ?? "").lowercased()
+                let text = [d["title"], d["po_number"], d["dropoff_name"], d["items"]]
+                    .compactMap { $0 as? String }.joined(separator: " ").lowercased()
+                return (!digits.isEmpty && po.filter(\.isNumber).contains(digits)) || text.contains(q)
+            }
+            return (["deliveries": found], 200)
+        // Today and expirations (sample answers shaped like API.md).
+        case ("GET", "admin", 2) where parts[1] == "today":
+            let jobs = deliveries.filter { ["new", "accepted", "picked_up"].contains($0["status"] as? String ?? "") }
+            return ([
+                "date": PortalDay.string(.now),
+                "live_day": ["active": false],
+                "attention": [
+                    ["type": "invoice_overdue", "urgent": true, "title": "Invoice 1006 is 10 days past due",
+                     "detail": "Winsupply, $450.00", "delivery_id": NSNull(), "invoice_id": "inv-demo-1006", "company_id": NSNull()],
+                    ["type": "day_open", "urgent": true, "title": "Yesterday's work day is still open",
+                     "detail": "End it to confirm the miles", "delivery_id": NSNull(), "invoice_id": NSNull(), "company_id": NSNull()],
+                    ["type": "new_job", "urgent": false, "title": "New job from Cascade Supply Co.",
+                     "detail": "Hillsboro tenant improvement", "delivery_id": "d3", "invoice_id": NSNull(), "company_id": "c1"],
+                    ["type": "miles", "urgent": false, "title": "Confirm miles for Monday",
+                     "detail": "Cascade Supply Co., 42 GPS miles", "delivery_id": NSNull(), "invoice_id": NSNull(),
+                     "company_id": NSNull(), "trip_id": "demo-trip-1"],
+                    ["type": "expiration", "urgent": false, "title": "Commercial insurance expires in 30 days",
+                     "detail": "Jan 23, 2027", "delivery_id": NSNull(), "invoice_id": NSNull(), "company_id": NSNull(),
+                     "expiration_id": "exp1"],
+                    ["type": "invite_request", "urgent": false, "title": "2 people asked for access",
+                     "detail": "Approve or dismiss them in Customers", "delivery_id": NSNull(), "invoice_id": NSNull(), "company_id": NSNull()],
+                    ["type": "something_new", "urgent": false, "title": "A row type this app doesn't know yet",
+                     "detail": "Shown as plain text", "delivery_id": NSNull(), "invoice_id": NSNull(), "company_id": NSNull()],
+                ],
+                "jobs": jobs,
+                "later_jobs": 2,
+                "delivered_today": deliveries.filter { $0["status"] as? String == "delivered" }.prefix(1).map { $0 },
+                "numbers": ["miles_today": 55, "miles_week": 560, "unpaid_count": 3, "unpaid_total": 1350,
+                            "overdue_count": 1, "overdue_total": 450, "paid_month": 5400],
+                "expirations": demoExpirations.prefix(3).map { $0 },
+            ], 200)
+        case ("GET", "admin", 2) where parts[1] == "expirations":
+            return (["expirations": demoExpirations,
+                     "ideas": ["Commercial insurance", "Truck registration", "Business license", "DOT medical card"]], 200)
+        case ("POST", "admin", 2) where parts[1] == "expirations":
+            var new = body
+            new["id"] = "exp-\(UUID().uuidString.lowercased())"
+            new["remind_days"] = body["remind_days"] ?? 30
+            new["state"] = "ok"
+            new["when_text"] = "Expires on \(body["expires_on"] as? String ?? "")"
+            demoExpirations.append(new)
+            return (["expiration": new], 201)
+        case ("PATCH", "admin", 3) where parts[1] == "expirations":
+            guard let i = demoExpirations.firstIndex(where: { $0["id"] as? String == parts[2] }) else { return nil }
+            for (key, value) in body { demoExpirations[i][key] = value }
+            return (["expiration": demoExpirations[i]], 200)
+        case ("DELETE", "admin", 3) where parts[1] == "expirations":
+            demoExpirations.removeAll { $0["id"] as? String == parts[2] }
+            return (["ok": true], 200)
         case ("POST", "deliveries", 1):
             var new = deliveries[2]
             for (key, value) in body { new[key] = value }

@@ -48,7 +48,7 @@ struct DeliveriesListView: View {
             // Large titles vanish on the navy bar after the list updates; the inline title is reliable.
             .navigationBarTitleDisplayMode(.inline)
             .brandNavigationBar()
-            .searchable(text: $search, placement: .navigationBarDrawer(displayMode: .always), prompt: "Number, PO, job site, address")
+            .searchable(text: $search, placement: .navigationBarDrawer(displayMode: .always), prompt: DeliverySearch.prompt)
             .task(id: reloadKey) {
                 // Short pause so typing in search doesn't send a request per letter.
                 if !search.isEmpty { try? await Task.sleep(for: .milliseconds(350)) }
@@ -103,7 +103,7 @@ struct DeliveriesListView: View {
     @ViewBuilder
     private var emptyState: some View {
         if !search.isEmpty {
-            ContentUnavailableView.search(text: search)
+            NoSearchResultsView(query: search)
         } else {
             switch filter {
             case .active:
@@ -123,7 +123,7 @@ struct DeliveriesListView: View {
     private func load(quiet: Bool = false) async {
         do {
             let result = try await session.api.deliveries(
-                status: filter.rawValue,
+                status: DeliverySearch.status(for: filter.rawValue, search: search),
                 search: search.nilIfBlank,
                 companyId: nil
             )
@@ -137,6 +137,34 @@ struct DeliveriesListView: View {
                 errorMessage = message
             }
         }
+    }
+}
+
+// MARK: - Search
+
+/// Search rules shared by the customer list and the admin jobs list.
+enum DeliverySearch {
+    static let prompt = "PO, delivery ID, job site or items"
+
+    /// A search typed while on Active looks through every delivery, since the PO someone is looking for
+    /// is usually already delivered. Other filters search only themselves.
+    static func status(for filter: String, search: String) -> String {
+        filter == "active" && !search.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "all" : filter
+    }
+}
+
+/// Nothing matched the search: say so, and suggest typing part of the PO.
+struct NoSearchResultsView: View {
+    let query: String
+
+    var body: some View {
+        ContentUnavailableView {
+            Label("No deliveries match \u{201C}\(query.trimmingCharacters(in: .whitespacesAndNewlines))\u{201D}",
+                  systemImage: "magnifyingglass")
+        } description: {
+            Text("Try part of the PO, like the last 4 digits.")
+        }
+        .accessibilityIdentifier("noSearchResults")
     }
 }
 

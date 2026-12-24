@@ -169,7 +169,9 @@ final class AppSession {
         InvoiceStore.shared.clear()
         ExpenseStore.shared.clear()
         FinanceSettingsStore.shared.clear()
+        // Also the saved Today screen.
         OfflineCache.clearFinance()
+        ExpirationStore.shared.clear()
         DeviceApprovalCenter.shared.clear()
         AdminNoticeRouter.shared.clear()
         #endif

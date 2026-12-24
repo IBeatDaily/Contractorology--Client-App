@@ -16,6 +16,7 @@ struct DeliveryDetailView: View {
     @State private var share: ShareItem?
     @State private var viewerPhotoId: String?
     @State private var showEdit = false
+    @State private var showProofOfDelivery = false
 
     /// Order files picked here that are uploading or failed (with Retry).
     @State private var fileQueue = OrderFileQueue()
@@ -78,6 +79,9 @@ struct DeliveryDetailView: View {
                     }
                 }
             }
+        }
+        .sheet(isPresented: $showProofOfDelivery) {
+            ProofOfDeliveryView(deliveryID: deliveryId)
         }
         .fullScreenCover(item: Binding(
             get: { viewerPhotoId.map { PhotoSelection(id: $0) } },
@@ -238,6 +242,16 @@ struct DeliveryDetailView: View {
             } else if d.statusKind == .delivered && d.signatureUrl == nil && d.receivedBy == nil {
                 Text("Proof of delivery isn't available for this delivery.")
                     .foregroundStyle(Brand.secondaryText)
+            }
+            if d.statusKind == .delivered {
+                // The PDF (signature, photos, times, never a price) to view, share or save.
+                Button {
+                    showProofOfDelivery = true
+                } label: {
+                    Label("Proof of delivery", systemImage: "doc.richtext")
+                        .frame(minHeight: 44)
+                }
+                .accessibilityIdentifier("proofOfDeliveryButton")
             }
         }
         .brandRow()

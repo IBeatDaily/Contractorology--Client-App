@@ -12,30 +12,41 @@ import SwiftUI
 @Observable
 final class JobsListModel {
     enum Filter: String, CaseIterable, Identifiable {
-        case active, delivered, all
+        /// The Today screen (`TodayModel`). This list then only loads every active job.
+        case today, active, delivered, all
 
         var id: String { rawValue }
 
         var title: String {
             switch self {
+            case .today: "Today"
             case .active: "Active"
             case .delivered: "Delivered"
             case .all: "All"
             }
         }
+
+        /// The choices in the filter bar. The Mac has Today at the top of its sidebar instead.
+        static var barCases: [Filter] { MacApp.isMac ? [.active, .delivered, .all] : allCases }
     }
 
-    var filter: Filter = .active {
+    /// iPhone opens on Today; the Mac's Deliveries section opens on Active.
+    var filter: Filter = MacApp.isMac ? .active : .today {
         didSet {
             guard filter != oldValue else { return }
             // Don't show delivered jobs under Active (or the other way round) while the new list loads.
             deliveries = []
+            shownQuery = ""
             hasLoaded = false
         }
     }
     var query = ""
 
     private(set) var deliveries: [Delivery] = []
+    /// The search whose results are in `deliveries` ("" when it's the plain list).
+    private(set) var shownQuery = ""
+    /// Every active job from the last answer (or the saved copy): the New count and which jobs are tracked.
+    private(set) var activeJobs: [Delivery] = []
     /// Jobs in New status, for the badge on Active and on the tab.
     private(set) var newCount = 0
     private(set) var isLoading = false
@@ -45,6 +56,10 @@ final class JobsListModel {
     private let api: APIClient
     /// Bumped per refresh so a slow, older answer can't replace a newer one.
     private var generation = 0
+    /// The active jobs request is counted on its own, so its answer is used even when the list beside it
+    /// failed or a newer refresh started (only an older answer arriving late is ignored).
+    private var activeRequests = 0
+    private var appliedActiveRequest = 0
     private var pendingRefresh: Task<Void, Never>?
 
     init(api: APIClient = .shared) {
@@ -54,8 +69,18 @@ final class JobsListModel {
     /// True once the first load finished, with jobs (live or saved) or with an error.
     var isReady: Bool { hasLoaded || errorMessage != nil }
 
+    /// Today with no search: the Today screen shows instead of this list.
+    var showsToday: Bool { filter == .today && query.trimmed.isEmpty }
+
     func delivery(withID id: String) -> Delivery? {
-        deliveries.first { $0.id == id }
+        deliveries.first { $0.id == id } ?? activeJobs.first { $0.id == id }
+    }
+
+    /// What the list holds for a filter and search: a search typed on Today or Active looks through every
+    /// delivery, since the PO being looked for is usually already delivered.
+    static func scope(filter: Filter, search: String) -> Filter {
+        guard !search.isEmpty, filter == .today || filter == .active else { return filter }
+        return .all
     }
 
     /// Refreshes once things settle, so a burst of triggers (several photos uploading, a status change and
@@ -83,43 +108,80 @@ final class JobsListModel {
 
     /// The current filter and search, plus every active job (for the New count and which jobs are tracked).
     /// With no signal, the list saved last time is shown, with changes waiting in the outbox on top.
+    /// The list and the active jobs are separate requests: either can fail without stopping the other.
     func refresh() async {
         generation += 1
         let current = generation
         let currentFilter = filter
         let search = query.trimmed
+        let scope = Self.scope(filter: currentFilter, search: search)
         isLoading = true
         defer { if current == generation { isLoading = false } }
 
-        if deliveries.isEmpty, search.isEmpty, let cached = OfflineCache.list(key: currentFilter.rawValue) {
-            show(cached, filter: currentFilter, active: OfflineCache.list(key: Self.activeCacheKey))
-            hasLoaded = true
+        if activeJobs.isEmpty, let cached = OfflineCache.list(key: Self.activeCacheKey) {
+            activeJobs = cached
+            countNew()
         }
 
-        do {
-            async let list = api.deliveries(status: currentFilter.rawValue, search: search.nilIfBlank, limit: 200)
-            async let activeJobs = api.deliveries(status: "active", limit: 500)
-            let (listResult, activeResult) = try await (list, activeJobs)
-
-            guard current == generation else { return }
-            if search.isEmpty { OfflineCache.saveList(listResult, key: currentFilter.rawValue) }
-            OfflineCache.saveList(activeResult, key: Self.activeCacheKey)
-            show(listResult, filter: currentFilter, active: activeResult)
-            updateTracking(activeResult)
-            hasLoaded = true
-            errorMessage = nil
-        } catch {
-            guard current == generation else { return }
-            // A 401 already went back to login; nothing to show.
-            if case .unauthorized? = error as? APIError { return }
-            guard let message = userMessage(for: error) else { return }
-            // No signal but the saved list is on screen: the offline note says enough.
-            if (error as? APIError)?.isOffline == true, hasLoaded, search.isEmpty {
+        if scope == .today {
+            // Today's content comes from `TodayModel`; only the active jobs are loaded here.
+            await refreshActive()
+            if current == generation {
+                hasLoaded = true
                 errorMessage = nil
-                return
             }
-            errorMessage = message
+            return
         }
+
+        if deliveries.isEmpty, search.isEmpty, let cached = OfflineCache.list(key: currentFilter.rawValue) {
+            show(cached, scope: scope, search: search)
+            hasLoaded = true
+        }
+
+        async let activeDone: Void = refreshActive()
+        do {
+            let list = try await api.deliveries(status: scope.rawValue, search: search.nilIfBlank, limit: 200)
+            if current == generation {
+                if search.isEmpty { OfflineCache.saveList(list, key: currentFilter.rawValue) }
+                show(list, scope: scope, search: search)
+                hasLoaded = true
+                errorMessage = nil
+            }
+        } catch {
+            if current == generation { showListError(error, search: search) }
+        }
+        // Always waits for the active jobs (never cancels them because the list failed).
+        await activeDone
+    }
+
+    /// `GET /deliveries?status=active`: the New count and which deliveries LocationSharing tracks. A failed
+    /// request changes nothing (it never means "nothing is tracked").
+    private func refreshActive() async {
+        activeRequests += 1
+        let request = activeRequests
+        do {
+            let active = try await api.deliveries(status: "active", limit: 500)
+            guard request > appliedActiveRequest else { return }
+            appliedActiveRequest = request
+            OfflineCache.saveList(active, key: Self.activeCacheKey)
+            activeJobs = active
+            countNew()
+            updateTracking(active)
+        } catch {
+            // LocationSharing keeps what it has; the next refresh (or its own launch check) tries again.
+        }
+    }
+
+    private func showListError(_ error: Error, search: String) {
+        // A 401 already went back to login; nothing to show.
+        if case .unauthorized? = error as? APIError { return }
+        guard let message = userMessage(for: error) else { return }
+        // No signal but the saved list is on screen: the offline note says enough.
+        if (error as? APIError)?.isOffline == true, hasLoaded, search.isEmpty {
+            errorMessage = nil
+            return
+        }
+        errorMessage = message
     }
 
     /// Resumes live location on launch, or stops it once nothing is tracked. Never in screenshot mode
@@ -136,34 +198,42 @@ final class JobsListModel {
 
     /// Re-applies waiting outbox changes without a network call (after one is queued or discarded).
     func reapplyOutbox() {
-        guard query.trimmed.isEmpty, let cached = OfflineCache.list(key: filter.rawValue) else {
+        countNew()
+        let search = query.trimmed
+        let scope = Self.scope(filter: filter, search: search)
+        guard search.isEmpty, scope != .today, let cached = OfflineCache.list(key: filter.rawValue) else {
             deliveries = deliveries.map { Outbox.shared.overlay($0) }
             return
         }
-        show(cached, filter: filter, active: OfflineCache.list(key: Self.activeCacheKey))
+        show(cached, scope: scope, search: search)
     }
 
     /// Updates one delivery in place after it changes on its screen.
     func apply(_ updated: Delivery) {
+        if let index = activeJobs.firstIndex(where: { $0.id == updated.id }) {
+            activeJobs[index] = updated
+        }
         guard let index = deliveries.firstIndex(where: { $0.id == updated.id }) else { return }
-        if Self.belongs(updated, to: filter) {
+        if Self.belongs(updated, to: Self.scope(filter: filter, search: query.trimmed)) {
             deliveries[index] = updated
         } else {
             deliveries.remove(at: index)
         }
     }
 
-    private func show(_ list: [Delivery], filter: Filter, active: [Delivery]?) {
-        let overlaid = list.map { Outbox.shared.overlay($0) }.filter { Self.belongs($0, to: filter) }
-        deliveries = filter == .active ? overlaid.sorted { Self.activeOrder($0, $1) } : overlaid
-        if let active {
-            newCount = active.map { Outbox.shared.overlay($0) }.count { $0.statusKind == .new }
-        }
+    private func show(_ list: [Delivery], scope: Filter, search: String) {
+        let overlaid = list.map { Outbox.shared.overlay($0) }.filter { Self.belongs($0, to: scope) }
+        deliveries = scope == .active ? overlaid.sorted { Self.activeOrder($0, $1) } : overlaid
+        shownQuery = search
+    }
+
+    private func countNew() {
+        newCount = activeJobs.map { Outbox.shared.overlay($0) }.count { $0.statusKind == .new }
     }
 
     private static func belongs(_ delivery: Delivery, to filter: Filter) -> Bool {
         switch filter {
-        case .active: delivery.statusKind.isActive
+        case .today, .active: delivery.statusKind.isActive
         case .delivered: delivery.statusKind == .delivered
         case .all: true
         }
@@ -190,13 +260,16 @@ final class JobsListModel {
 
 // MARK: - List
 
-/// The admin Deliveries tab: Active / Delivered / All with a New count, search, a client filter, and the work
-/// day bar on top. Changes waiting in the outbox show right away.
+/// The admin Deliveries tab: Today / Active / Delivered / All with a New count, search, a client filter, and
+/// the work day bar on top (inside the list on Today). Changes waiting in the outbox show right away.
 struct AdminJobsListView: View {
+    /// An invite request row on Today: the Customers tab.
+    let onOpenCustomers: () -> Void
     /// Opens a delivery from a tapped notification (nil shows the list itself).
     let onOpenDelivery: (String?) -> Void
 
     @Environment(JobsListModel.self) private var model
+    @Environment(TodayModel.self) private var today
     @Environment(\.scenePhase) private var scenePhase
 
     @State private var showNewDelivery = false
@@ -216,38 +289,27 @@ struct AdminJobsListView: View {
         let query: String
     }
 
+    init(onOpenCustomers: @escaping () -> Void, onOpenDelivery: @escaping (String?) -> Void) {
+        self.onOpenCustomers = onOpenCustomers
+        self.onOpenDelivery = onOpenDelivery
+    }
+
     var body: some View {
         @Bindable var model = model
 
-        List {
-            if let error = model.errorMessage, !model.deliveries.isEmpty {
-                ErrorBanner(message: error) { Task { await model.refresh() } }
-                    .listRowSeparator(.hidden)
-                    .listRowBackground(Color.clear)
-            }
-
-            ForEach(visibleDeliveries) { delivery in
-                NavigationLink(value: DeliveryRoute(id: delivery.id)) {
-                    JobRow(delivery: delivery)
-                }
-                .brandRow()
-                .accessibilityIdentifier("deliveryRow-\(delivery.number ?? 0)")
-            }
-        }
-        .listStyle(.plain)
-        .brandListBackground()
-        .overlay { emptyState }
+        content
         .safeAreaInset(edge: .top, spacing: 0) { topBar }
-        .navigationTitle("Deliveries")
+        .navigationTitle(model.showsToday ? "Today" : "Deliveries")
         // Large titles vanish on the navy bar after the list updates; the inline title is reliable.
         .navigationBarTitleDisplayMode(.inline)
         .brandNavigationBar()
         .searchable(text: $model.query, isPresented: $isSearching,
                     placement: .navigationBarDrawer(displayMode: .always),
-                    prompt: "Number, PO, job site, address")
+                    prompt: DeliverySearch.prompt)
+        // The jobs list. Today has its own pull down (Today and the active jobs).
         .refreshable { await model.refresh() }
         .macCommands(new: { showNewDelivery = true },
-                     refresh: { Task { await model.refresh() } },
+                     refresh: { Task { await refreshShown() } },
                      find: $isSearching)
         .toolbar {
             ToolbarItem(placement: .primaryAction) {
@@ -318,6 +380,51 @@ struct AdminJobsListView: View {
         }
     }
 
+    /// Today (no search typed), or the jobs list (a filter, or search results).
+    @ViewBuilder
+    private var content: some View {
+        if model.showsToday {
+            TodayList(
+                openWorkDay: MacApp.isMac ? nil : { liveDaySheet = $0 },
+                showActive: { model.filter = .active },
+                showCustomers: onOpenCustomers
+            )
+        } else {
+            jobsList
+        }
+    }
+
+    private func refreshShown() async {
+        if model.showsToday {
+            async let todayDone: Void = today.refresh()
+            async let jobsDone: Void = model.refresh()
+            _ = await (todayDone, jobsDone)
+        } else {
+            await model.refresh()
+        }
+    }
+
+    private var jobsList: some View {
+        List {
+            if let error = model.errorMessage, !visibleDeliveries.isEmpty {
+                ErrorBanner(message: error) { Task { await model.refresh() } }
+                    .listRowSeparator(.hidden)
+                    .listRowBackground(Color.clear)
+            }
+
+            ForEach(visibleDeliveries) { delivery in
+                NavigationLink(value: DeliveryRoute(id: delivery.id)) {
+                    JobRow(delivery: delivery)
+                }
+                .brandRow()
+                .accessibilityIdentifier("deliveryRow-\(delivery.number ?? 0)")
+            }
+        }
+        .listStyle(.plain)
+        .brandListBackground()
+        .overlay { emptyState }
+    }
+
     /// Offline note, a tapped notification that couldn't open, the work day bar, the filter and the client menu.
     private var topBar: some View {
         @Bindable var model = model
@@ -339,10 +446,15 @@ struct AdminJobsListView: View {
             // The Mac never holds the work day (no GPS): it only shows the day running on the iPhone.
             LiveDayMacInfo()
             #else
-            LiveDayBar { liveDaySheet = $0 }
+            // On Today the work day card is the first row of the Today list instead, and a search typed
+            // there shows only its results.
+            if model.filter != .today {
+                LiveDayBar { liveDaySheet = $0 }
+            }
             #endif
             JobFilterBar(selection: $model.filter, newCount: model.newCount)
-            if clientFilterID != nil || clientOptions.count > 1 {
+            // Not on Today (or a search typed there): the client filter is ignored there, so it isn't shown.
+            if model.filter != .today, clientFilterID != nil || clientOptions.count > 1 {
                 clientFilterMenu
             }
         }
@@ -385,8 +497,8 @@ struct AdminJobsListView: View {
                 withAnimation { tapNotice = "Couldn't open that delivery. It may have been removed, or there's no signal." }
             }
 
-        case .team, .inviteRequest:
-            // Opened by the admin screens (a customer's People, or the invite request), never a delivery.
+        case .team, .inviteRequest, .today:
+            // Opened by the admin tabs (a customer's People, the invite request, or Today), never a delivery.
             return
         }
     }
@@ -433,8 +545,15 @@ struct AdminJobsListView: View {
             .sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
     }
 
+    /// A search typed on Today whose results haven't come back yet: nothing to show until they do.
+    private var isWaitingForTodaySearch: Bool {
+        model.filter == .today && model.query.trimmed != model.shownQuery
+    }
+
     private var visibleDeliveries: [Delivery] {
-        guard let clientFilterID else { return model.deliveries }
+        if isWaitingForTodaySearch { return [] }
+        // Today's search results ignore the client filter (its menu isn't showing there).
+        guard model.filter != .today, let clientFilterID else { return model.deliveries }
         return model.deliveries.filter { $0.companyId == clientFilterID }
     }
 
@@ -475,7 +594,13 @@ struct AdminJobsListView: View {
 
     @ViewBuilder
     private var emptyState: some View {
-        if !model.deliveries.isEmpty, visibleDeliveries.isEmpty {
+        if isWaitingForTodaySearch {
+            if let error = model.errorMessage {
+                ErrorStateView(message: error) { Task { await model.refresh() } }
+            } else {
+                LoadingStateView(text: "Searching…")
+            }
+        } else if !model.deliveries.isEmpty, visibleDeliveries.isEmpty {
             ContentUnavailableView {
                 Label("No jobs for this client", systemImage: "building.2")
             } description: {
@@ -490,7 +615,7 @@ struct AdminJobsListView: View {
             } else if let error = model.errorMessage {
                 ErrorStateView(message: error) { Task { await model.refresh() } }
             } else if !model.query.trimmed.isEmpty {
-                ContentUnavailableView.search(text: model.query)
+                NoSearchResultsView(query: model.query)
             } else {
                 EmptyStateView(
                     title: model.filter == .active ? "No active deliveries" : "No deliveries",
@@ -502,8 +627,8 @@ struct AdminJobsListView: View {
     }
 }
 
-/// Warning above the list when a refresh fails but older results are still showing.
-private struct ErrorBanner: View {
+/// Warning above the list when a refresh fails but older results are still showing (also on Today).
+struct ErrorBanner: View {
     let message: String
     let retry: () -> Void
 
@@ -525,7 +650,7 @@ private struct ErrorBanner: View {
 
 // MARK: - Filter bar
 
-/// Big Active / Delivered / All segments with a count of New jobs on Active. Custom rather than a segmented
+/// Big Today / Active / Delivered / All segments (no Today on the Mac) with a count of New jobs on Active. Custom rather than a segmented
 /// picker so the segments are glove sized and can show a badge.
 struct JobFilterBar: View {
     @Binding var selection: JobsListModel.Filter
@@ -533,7 +658,7 @@ struct JobFilterBar: View {
 
     var body: some View {
         HStack(spacing: 4) {
-            ForEach(JobsListModel.Filter.allCases) { filter in
+            ForEach(JobsListModel.Filter.barCases) { filter in
                 let isSelected = filter == selection
                 Button {
                     selection = filter

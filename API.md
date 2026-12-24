@@ -843,3 +843,42 @@ The delivery object has `"client_call": { "name": "Mark", "phone": "503..." }` f
 `POST /deliveries/{id}/issues` (admin, multipart): `stage` (`pickup` or `dropoff`), `reason` (`damaged`, `short`, `wrong_item`, `refused`, `other`), `note` (required for `other`), `file` (photos, repeat), `client_id` (a UUID per report, always send it), `at`. Returns `201 { "issue" }`. The customer's team gets a push (`type: "delivery_issue"`, `delivery_id`; tapping opens the delivery) and the person who booked gets an email. Day rate customers get the push only.
 
 `PATCH /issues/{id}` (admin) `{ "resolved": true, "resolution": "Sent the rest next day" }` → `{ "issue" }`. `{ "resolved": false }` reopens it.
+
+## Today, expirations and PO search (December 2026)
+
+Run migration 022 before deploying this one.
+
+### GET /admin/today  (admin)
+Everything for the Today screen in one call:
+```json
+{
+  "date": "2026-12-24",
+  "live_day": { "active": false },
+  "attention": [ { "type": "invoice_overdue", "urgent": true, "title": "Invoice 1006 is 10 days past due", "detail": "Winsupply, $450.00",
+                   "delivery_id": null, "invoice_id": "uuid", "company_id": null } ],
+  "jobs": [ delivery objects ],
+  "later_jobs": 2,
+  "delivered_today": [ delivery objects ],
+  "numbers": { "miles_today": 55, "miles_week": 560, "unpaid_count": 1, "unpaid_total": 450, "overdue_count": 0, "overdue_total": 0, "paid_month": 5400 },
+  "expirations": [ expiration objects ]
+}
+```
+`live_day` is the same object as `GET /admin/live-day`. `jobs` is every open job due today or earlier, with no date, or already picked up. `attention` is sorted, urgent first. Show `title` and `detail` as they are. `type` is one of `device_approval`, `day_open`, `problem`, `card_failed`, `late_job`, `invoice_overdue`, `expiration` (also has `expiration_id`), `new_job`, `waiting`, `invoice_draft`, `miles` (also has `trip_id`), `invite_request`. New types can be added later, so show an unknown type as a plain row.
+
+What a tap opens: `delivery_id` first, then `invoice_id`, then by type (approvals, work day, mileage, customers, expirations).
+
+### Expirations  (admin)
+Expiration object: `{ "id", "name", "expires_on": "2027-01-23", "remind_days": 30, "notes", "days_left": 30, "state": "ok" | "soon" | "expired", "when_text": "Expires in 30 days", "created_at", "updated_at" }`
+
+* `GET /admin/expirations` returns `{ "expirations": [...], "ideas": ["Commercial insurance", ...] }`, soonest first. `ideas` are suggested names.
+* `POST /admin/expirations` with `name`, `expires_on`, and optionally `remind_days` (1 to 180, 30 if left out) and `notes`. Returns `201 { "expiration": {...} }`.
+* `PATCH /admin/expirations/{id}` with any of those. A new `expires_on` starts the warnings over.
+* `DELETE /admin/expirations/{id}`
+
+Warnings go out about 5 PM Pacific (6 PM in summer) by push and email: `remind_days` ahead, then 14, 7 and 1 days, on the day, and weekly for four weeks after. The push has `"type": "expiration"` and no `delivery_id`. Tapping it should open Today.
+
+### GET /deliveries: PO search and dates
+`q` now finds a PO however it's typed: `PO 12-3456`, `po#123456` and `123456` all match. `from` and `to` (YYYY-MM-DD, Pacific) limit the list to the day delivered, or the day requested when it isn't delivered yet. Search with `status=all` or `status=delivered` to find finished jobs.
+
+### GET /deliveries/{id}/pod  and  GET /share/{token}/pod
+The proof of delivery as a PDF: customer, PO, addresses, times, who received it, the signature and up to 6 photos. Never a price. Add `?download=1` to save it instead of opening it. Answers `409` until the delivery is delivered. The first one needs the login like photos do, and customers only get their own.
