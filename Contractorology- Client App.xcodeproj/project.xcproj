@@ -87,7 +87,7 @@
         "INFOPLIST_KEY_UISupportedInterfaceOrientations_iPhone": "UIInterfaceOrientationPortrait",
         "IPHONEOS_DEPLOYMENT_TARGET": "17.0",
         "LD_RUNPATH_SEARCH_PATHS": "@executable_path/Frameworks",
-        "MARKETING_VERSION": "1.4",
+        "MARKETING_VERSION": "1.5",
         "PRODUCT_BUNDLE_IDENTIFIER[config=Debug Admin]": "com.brandonkoch.Contractorology.admin",
         "PRODUCT_BUNDLE_IDENTIFIER[config=Debug]": "com.brandonkoch.Contractorology",
         "PRODUCT_BUNDLE_IDENTIFIER[config=Release Admin]": "com.brandonkoch.Contractorology.admin",

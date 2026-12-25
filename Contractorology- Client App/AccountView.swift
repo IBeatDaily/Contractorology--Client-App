@@ -117,6 +117,10 @@ struct AccountView: View {
                 deliveryAlertsSection
             }
 
+            #if !ADMIN
+            PaymentCardSection()
+            #endif
+
             #if ADMIN
             // The admin's Require Face ID toggle is under More (same setting).
             if !isAdmin {
@@ -317,6 +321,86 @@ struct AccountView: View {
         }
     }
 }
+
+#if !ADMIN
+// MARK: - Payment card
+
+/// The company's payment card (`GET /company/card`). Shown only while cards are taken and the company has
+/// one on file or books with a card. Add or Replace opens the portal's card page (`POST /company/card`) in
+/// Safari; the row reloads when it closes. Hidden if it can't be loaded.
+struct PaymentCardSection: View {
+    @Environment(AppSession.self) private var session
+
+    @State private var card: CompanyCard?
+    @State private var cardPage: CardPageLink?
+    @State private var opening = false
+    @State private var errorMessage: String?
+
+    private struct CardPageLink: Identifiable {
+        let id = UUID()
+        let url: URL
+    }
+
+    var body: some View {
+        Group {
+            if let card, card.showsRow {
+                Section {
+                    HStack(spacing: 12) {
+                        Label {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("Payment card")
+                                Text(card.hasCard ? (card.cardLabel?.nilIfBlank ?? "Card on file") : "No card on file")
+                                    .font(.subheadline)
+                                    .foregroundStyle(Brand.secondaryText)
+                            }
+                        } icon: {
+                            Image(systemName: "creditcard")
+                        }
+                        Spacer(minLength: 8)
+                        Button {
+                            Task { await openCardPage() }
+                        } label: {
+                            if opening {
+                                ProgressView()
+                            } else {
+                                Text(card.hasCard ? "Replace card" : "Add card")
+                            }
+                        }
+                        .buttonStyle(.bordered)
+                        .disabled(opening)
+                        .accessibilityIdentifier("paymentCardButton")
+                    }
+                    .accessibilityElement(children: .contain)
+                } footer: {
+                    Text("The card is typed into Square's secure form on the portal, never into this app.")
+                }
+                .brandRow()
+            }
+        }
+        .task { await load() }
+        .sheet(item: $cardPage, onDismiss: { Task { await load() } }) { page in
+            SafariView(url: page.url)
+                .ignoresSafeArea()
+        }
+        .errorAlert($errorMessage)
+    }
+
+    private func load() async {
+        // Not shown when it can't be loaded (for example a login that can't manage the card).
+        card = try? await session.api.companyCard()
+    }
+
+    private func openCardPage() async {
+        opening = true
+        defer { opening = false }
+        do {
+            cardPage = CardPageLink(url: try await session.api.companyCardPage())
+        } catch {
+            errorMessage = userMessage(for: error)
+        }
+    }
+}
+#endif
 
 // MARK: - Where you're logged in
 

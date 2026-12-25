@@ -548,6 +548,25 @@ nonisolated struct CompanyResponse: Codable, Sendable {
     let users: [CompanyUser]?
 }
 
+/// `GET /company/card` (see "Clients (customer side)" in API.md).
+nonisolated struct CompanyCard: Codable, Sendable {
+    var available: FlexBool?
+    var testMode: FlexBool?
+    var cardOnFile: FlexBool?
+    var cardLabel: String?
+    var cardDeliveriesLeft: Int?
+
+    var isAvailable: Bool { available?.value == true }
+    var hasCard: Bool { cardOnFile?.value == true }
+    /// Shown in Account when cards are taken and this company has one or uses card bookings.
+    var showsRow: Bool { isAvailable && (hasCard || (cardDeliveriesLeft ?? 0) > 0) }
+}
+
+/// `POST /company/card`
+nonisolated struct CardPageResponse: Codable, Sendable {
+    let url: String
+}
+
 nonisolated struct Invite: Codable, Identifiable, Hashable, Sendable {
     let code: String
     let role: String?
@@ -1062,6 +1081,11 @@ private nonisolated struct LoginErrorEnvelope: Codable, Sendable {
     let needsCode: FlexBool?
     let needsApproval: FlexBool?
 }
+
+/// The 402 body from POST /deliveries when the company has to add a card first.
+private nonisolated struct NeedsCardEnvelope: Codable, Sendable {
+    let needsCard: FlexBool?
+}
 #if ADMIN
 /// The 409 body from POST /admin/companies when the client looks like one that already exists.
 private nonisolated struct DuplicateEnvelope: Codable, Sendable {
@@ -1107,11 +1131,15 @@ enum APIError: LocalizedError {
     /// 403 from POST /auth/login with `needs_approval: true`: this device isn't approved for the
     /// admin account yet. Brandon was emailed a link; the same login can be sent again after he approves.
     case needsApproval(String)
+    /// 402 from POST /deliveries with `needs_card: true`: the company has to add a payment card first.
+    /// `message` is the server's text, safe to show.
+    case needsCard(String)
 
     var status: Int? {
         switch self {
         case .server(let status, _): status
         case .unauthorized, .needsCode: 401
+        case .needsCard: 402
         case .needsApproval: 403
         #if ADMIN
         case .duplicate, .notHolder, .dayOnOtherPhone: 409
@@ -1139,7 +1167,7 @@ enum APIError: LocalizedError {
     var errorDescription: String? {
         switch self {
         case .server(_, let message), .unauthorized(let message), .network(let message, _), .decoding(let message),
-             .needsCode(let message), .needsApproval(let message):
+             .needsCode(let message), .needsApproval(let message), .needsCard(let message):
             message
         #if ADMIN
         case .duplicate(let message, _), .notHolder(let message, _), .dayOnOtherPhone(let message):
@@ -1381,6 +1409,10 @@ final class APIClient {
                 // (A 429 with needs_approval stays a plain server error so its text is shown as is.)
                 throw APIError.needsApproval(message)
             }
+            if http.statusCode == 402,
+               (try? decoder.decode(NeedsCardEnvelope.self, from: data))?.needsCard?.value == true {
+                throw APIError.needsCard(message)
+            }
             #if ADMIN
             if http.statusCode == 409,
                let dup = try? decoder.decode(DuplicateEnvelope.self, from: data),
@@ -1602,6 +1634,23 @@ final class APIClient {
 
     func company() async throws -> CompanyResponse {
         try await send("GET", "/company")
+    }
+
+    /// `GET /company/card`: whether cards are taken, and the card on file.
+    func companyCard() async throws -> CompanyCard {
+        try await send("GET", "/company/card")
+    }
+
+    /// `POST /company/card`: the portal's card page (good for 2 hours), to open in Safari.
+    func companyCardPage() async throws -> URL {
+        let response = try await send("POST", "/company/card", as: CardPageResponse.self)
+        let text = response.url.trimmingCharacters(in: .whitespacesAndNewlines)
+        // The portal may send a path or a full address; only https is ever opened.
+        let url = text.hasPrefix("/") ? URL(string: text, relativeTo: Self.host)?.absoluteURL : URL(string: text)
+        guard let url, url.scheme?.lowercased() == "https" else {
+            throw APIError.decoding("The card page link didn't look right. Try again.")
+        }
+        return url
     }
 
     func liveDriver() async throws -> LiveDriver {

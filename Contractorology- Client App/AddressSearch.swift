@@ -127,15 +127,25 @@ extension AddressCompleter: MKLocalSearchCompleterDelegate {
 struct AddressField: View {
     let title: String
     @Binding var value: AddressValue
+    /// Called when the field loses focus with text but no pin (typed by hand), and no suggestion is being
+    /// picked, so the form can look the pin up.
+    var onEndEditing: (() -> Void)? = nil
+    /// Bump to close the suggestions and end editing (the form does this when a client is picked).
+    var closeSuggestions = 0
 
     @State private var completer = AddressCompleter()
     @State private var resolving = false
     @FocusState private var focused: Bool
+    /// The text as last typed in this field, to tell typing from the form filling the field in.
+    @State private var typedText: String?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             HStack {
-                TextField(title, text: $value.text, axis: .vertical)
+                TextField(title, text: Binding(
+                    get: { value.text },
+                    set: { typedText = $0; value.text = $0 }
+                ), axis: .vertical)
                     .textContentType(.fullStreetAddress)
                     .focused($focused)
                 if resolving {
@@ -181,10 +191,27 @@ struct AddressField: View {
                 value.pickedText = nil
                 value.mapItem = nil
             }
-            if focused && value.pickedText == nil { completer.update(query: newText) }
+            guard focused else { return }
+            if newText != typedText && !resolving {
+                // Filled in by the form (picking a client, a job site): close the suggestions.
+                completer.clear()
+                focused = false
+            } else if value.pickedText == nil {
+                completer.update(query: newText)
+            }
+        }
+        .onChange(of: closeSuggestions) {
+            completer.clear()
+            focused = false
         }
         .onChange(of: focused) { _, isFocused in
-            if !isFocused { completer.clear() }
+            guard !isFocused else { return }
+            completer.clear()
+            // Typed by hand and left without a pin. A suggestion tapped meanwhile still wins: its pin
+            // arrives with its own text, and the form drops a lookup result once the address has a pin.
+            if !resolving, !value.hasCoordinate, !value.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                onEndEditing?()
+            }
         }
     }
 
@@ -199,6 +226,160 @@ struct AddressField: View {
         }
         focused = false
     }
+}
+
+/// Finds the pin for an address that has text but no pin: one the app filled in (a company or client
+/// address, a remembered pickup, a copied delivery, a job site saved without a pin) or one typed by hand.
+/// So miles and the estimate work without picking it from the suggestions.
+enum AddressLookup {
+    /// How long to wait for MapKit before leaving the address without a pin.
+    nonisolated static let timeout: Duration = .seconds(8)
+
+    /// The address with its pin, keeping `text` exactly as it was. Nil unless MapKit finds a street address
+    /// in the Portland area that matches the text (see `bestMatch`), or after `timeout`.
+    static func pinned(_ text: String, timeout: Duration = timeout) async -> AddressValue? {
+        guard let wanted = Wanted(text) else { return nil }
+        let query = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let items = await RouteMiles.firstResult(within: timeout) { () -> [MKMapItem]? in
+            let request = MKLocalSearch.Request()
+            request.naturalLanguageQuery = query
+            request.region = AddressCompleter.portlandRegion
+            request.resultTypes = .address
+            return try? await MKLocalSearch(request: request).start().mapItems
+        } ?? []
+        let candidates = items.map { item in
+            Candidate(number: item.placemark.subThoroughfare, street: item.placemark.thoroughfare,
+                      zip: item.placemark.postalCode, city: item.placemark.locality)
+        }
+        guard let index = bestMatch(for: wanted, in: candidates) else { return nil }
+        let item = items[index]
+        let coordinate = item.placemark.coordinate
+        // pickedText is the text as filled in, so editing it by hand still clears the pin.
+        return AddressValue(text: text, latitude: coordinate.latitude, longitude: coordinate.longitude,
+                            pickedText: text, mapItem: item)
+    }
+
+    // MARK: Matching
+
+    /// What the text asks for: the house number, then everything after it (street, city, state, ZIP),
+    /// normalized.
+    nonisolated struct Wanted {
+        let number: String
+        /// Words after the house number, normalized ("sw 257th ave troutdale or 97060").
+        let rest: [String]
+        /// How many of `rest` are in the same comma separated part as the house number (the whole of
+        /// `rest` when the text has no commas).
+        let streetPartCount: Int
+        /// The 5 digit ZIP, when the text has one.
+        let zip: String?
+
+        /// Nil when the text has no house number (a business name or a typed place).
+        init?(_ text: String) {
+            // The house number starts the first comma separated part that begins with a digit
+            // ("Acme Supply, 2103 SW 257th Ave, ...").
+            let parts = text.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }
+            guard let start = parts.firstIndex(where: { $0.first?.isNumber == true }) else { return nil }
+            let words = AddressLookup.words(parts[start...].joined(separator: " "))
+            guard let first = words.first else { return nil }
+            number = first
+            rest = Array(words.dropFirst())
+            streetPartCount = max(0, AddressLookup.words(parts[start]).count - 1)
+            zip = rest.last(where: { $0.count >= 5 && $0.prefix(5).allSatisfy(\.isNumber) && ($0.count == 5 || $0.dropFirst(5).first == "-") })
+                .map { String($0.prefix(5)) }
+        }
+    }
+
+    /// One MapKit result's address parts.
+    nonisolated struct Candidate {
+        var number: String?
+        var street: String?
+        var zip: String?
+        var city: String?
+    }
+
+    /// The result to use: the one whose house number, direction, street name and street type match the
+    /// text, and whose ZIP matches (or, when the text has no ZIP, whose city is in the text). If none
+    /// matches that exactly, and exactly one result has the same house number, street name and ZIP, that one
+    /// (MapKit sometimes files an address under another direction or street type, like "NE 257th Dr" for
+    /// "SW 257th Ave"). Otherwise nil.
+    nonisolated static func bestMatch(for wanted: Wanted, in candidates: [Candidate]) -> Int? {
+        let number = wanted.number
+        let exact = candidates.indices.first { i in
+            let c = candidates[i]
+            guard c.number.map(normalizedNumber) == normalizedNumber(number),
+                  let street = c.street.map(words), !street.isEmpty,
+                  wanted.rest.starts(with: street) else { return false }
+            // "257th" in MapKit must not match "257th Ave" in the text, or "Main St" match "Main St N". Only
+            // within the street's own comma part, so a city like "West Linn" after a comma is fine.
+            if street.count < wanted.streetPartCount, let next = wanted.rest.dropFirst(street.count).first,
+               streetTypes.contains(next) || directions.contains(next) {
+                return false
+            }
+            let after = Array(wanted.rest.dropFirst(street.count))
+            if let zip = wanted.zip {
+                return c.zip.map { String($0.prefix(5)) } == zip
+            }
+            // No ZIP in the text: its city has to be there instead.
+            guard let city = c.city.map(words), !city.isEmpty else { return false }
+            return contains(after, city)
+        }
+        if let exact { return exact }
+
+        guard let zip = wanted.zip else { return nil }
+        let textName = Array(wanted.rest.drop(while: { directions.contains($0) }))
+        let loose = candidates.indices.filter { i in
+            let c = candidates[i]
+            guard c.number.map(normalizedNumber) == normalizedNumber(number),
+                  c.zip.map({ String($0.prefix(5)) }) == zip,
+                  let street = c.street.map(words) else { return false }
+            let name = streetName(street)
+            return !name.isEmpty && textName.starts(with: name)
+        }
+        return loose.count == 1 ? loose[0] : nil
+    }
+
+    /// A street without its direction and type: "nw st helens rd" gives "st helens".
+    nonisolated private static func streetName(_ street: [String]) -> [String] {
+        var name = street
+        while let first = name.first, directions.contains(first) { name.removeFirst() }
+        while let last = name.last, directions.contains(last) || streetTypes.contains(last) { name.removeLast() }
+        return name
+    }
+
+    nonisolated private static func contains(_ words: [String], _ part: [String]) -> Bool {
+        guard !part.isEmpty, words.count >= part.count else { return false }
+        return (0...(words.count - part.count)).contains { Array(words[$0..<($0 + part.count)]) == part }
+    }
+
+    /// Lowercase words with punctuation removed and common spellings made the same:
+    /// "N.W. Saint Helens Road" gives ["nw", "st", "helens", "rd"].
+    nonisolated static func words(_ text: String) -> [String] {
+        let cleaned = text.lowercased()
+            .replacingOccurrences(of: ".", with: "")
+            .replacingOccurrences(of: "'", with: "")
+            .replacingOccurrences(of: "’", with: "")
+            .map { $0.isLetter || $0.isNumber || $0 == "-" ? $0 : " " }
+        return String(cleaned).split(separator: " ").map { abbreviations[String($0)] ?? String($0) }
+    }
+
+    nonisolated private static func normalizedNumber(_ number: String) -> String {
+        number.lowercased().filter { $0.isLetter || $0.isNumber }
+    }
+
+    nonisolated private static let abbreviations: [String: String] = [
+        "north": "n", "south": "s", "east": "e", "west": "w",
+        "northeast": "ne", "northwest": "nw", "southeast": "se", "southwest": "sw",
+        "avenue": "ave", "av": "ave", "street": "st", "str": "st", "drive": "dr", "road": "rd",
+        "boulevard": "blvd", "lane": "ln", "court": "ct", "place": "pl", "parkway": "pkwy", "highway": "hwy",
+        "terrace": "ter", "circle": "cir", "trail": "trl", "square": "sq", "freeway": "fwy",
+        "expressway": "expy", "crossing": "xing", "alley": "aly", "plaza": "plz", "point": "pt",
+        "saint": "st", "mount": "mt", "fort": "ft",
+    ]
+    nonisolated private static let directions: Set<String> = ["n", "s", "e", "w", "ne", "nw", "se", "sw"]
+    nonisolated private static let streetTypes: Set<String> = [
+        "ave", "st", "dr", "rd", "blvd", "ln", "ct", "pl", "pkwy", "hwy", "ter", "cir", "trl", "sq", "way",
+        "loop", "fwy", "expy", "xing", "aly", "plz", "pt",
+    ]
 }
 
 enum RouteMiles {

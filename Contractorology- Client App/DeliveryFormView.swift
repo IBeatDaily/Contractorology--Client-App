@@ -109,6 +109,36 @@ struct DeliveryFormView: View {
     /// Sent as `client_id` on every try of this booking, so a retry after a dropped connection returns the
     /// delivery already made instead of a second one. A new one after a booking goes through.
     @State private var bookingClientID = UUID()
+    /// Both addresses had pins but no route came back (or it timed out).
+    @State private var milesFailed = false
+    /// Bumped by "Try again" under Price to work out the miles again.
+    @State private var milesRetry = 0
+    @State private var loadingRates = false
+    /// Bumped each time the app fills in an address, so a slow pin lookup for an older fill is dropped.
+    @State private var pickupFill = 0
+    @State private var dropoffFill = 0
+    /// The text a pin lookup is running for, on each side (nil when none is).
+    @State private var pickupLookupText: String?
+    @State private var dropoffLookupText: String?
+    /// Bumped when a client is picked, to close the pickup address suggestions.
+    @State private var closePickupSuggestions = 0
+    /// After hours was turned on by the app for a Saturday or Sunday (not by hand), so it may turn it off.
+    @State private var afterHoursAuto = false
+    /// The person flipped After hours themselves: the date never changes it again on this form.
+    @State private var afterHoursByHand = false
+    /// Customer app: asking "Book without a price?" before booking.
+    @State private var confirmNoPrice = false
+    /// Customer app: the server's 402 `needs_card` message, with Add card.
+    @State private var needsCardMessage: String?
+    @State private var cardPage: CardPage?
+    @State private var openingCardPage = false
+
+    private struct CardPage: Identifiable {
+        let id = UUID()
+        let url: URL
+    }
+
+    private enum Side { case pickup, dropoff }
     @State private var rates: Rates?
     @State private var showsPrices = false
     @State private var prepared = false
@@ -145,15 +175,26 @@ struct DeliveryFormView: View {
     }
 
     private var canSubmit: Bool {
-        // Not while the route is being worked out: the miles (and price) would be missing or old.
+        // Not while a pin is being looked up or the route worked out: the miles (and price) would be
+        // missing or old.
         #if ADMIN
-        !dropoff.text.trimmed.isEmpty && !saving && !calculatingMiles && (!isAdminCreate || client != nil)
+        !dropoff.text.trimmed.isEmpty && !saving && !findingMiles && (!isAdminCreate || client != nil)
         #else
-        !dropoff.text.trimmed.isEmpty && !saving && !calculatingMiles
+        !dropoff.text.trimmed.isEmpty && !saving && !findingMiles
         #endif
     }
 
-    private var routeKey: String { "\(pickup.coordinateKey)|\(dropoff.coordinateKey)" }
+    /// A pin lookup is running for an address as it reads now. Picking a suggestion or editing the text
+    /// ends this at once, even while the lookup itself is still finishing.
+    private var lookingUpPins: Bool {
+        (pickupLookupText != nil && pickupLookupText == pickup.text && !pickup.hasCoordinate)
+            || (dropoffLookupText != nil && dropoffLookupText == dropoff.text && !dropoff.hasCoordinate)
+    }
+
+    /// Shows the miles spinner and keeps Book off.
+    private var findingMiles: Bool { calculatingMiles || lookingUpPins }
+
+    private var routeKey: String { "\(pickup.coordinateKey)|\(dropoff.coordinateKey)|\(milesRetry)" }
 
     private static let termsURL = URL(string: "https://contractorology.co/terms")!
 
@@ -230,6 +271,23 @@ struct DeliveryFormView: View {
         } message: {
             Text(siteMessage ?? "")
         }
+        .alert("Book without a price?", isPresented: $confirmNoPrice) {
+            Button("Book") { Task { await submit(priceConfirmed: true) } }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("Brandon will confirm it with you.")
+        }
+        .alert("Add a card", isPresented: Binding(get: { needsCardMessage != nil }, set: { if !$0 { needsCardMessage = nil } })) {
+            Button("Add card") { Task { await openCardPage() } }
+            Button("Not now", role: .cancel) {}
+        } message: {
+            Text(needsCardMessage ?? "")
+        }
+        // The card page opens over the form, so everything typed is still there afterwards.
+        .sheet(item: $cardPage) { page in
+            SafariView(url: page.url)
+                .ignoresSafeArea()
+        }
     }
 
     // MARK: Form
@@ -257,7 +315,8 @@ struct DeliveryFormView: View {
 
             Section {
                 TextField("Pickup name", text: $pickupName)
-                AddressField(title: "Pickup address", value: $pickup)
+                AddressField(title: "Pickup address", value: $pickup, onEndEditing: { appFilled(.pickup) },
+                             closeSuggestions: closePickupSuggestions)
                 TextField("Pickup contact", text: $pickupContact)
                     .textContentType(.name)
                 TextField("Pickup phone", text: $pickupPhone)
@@ -269,7 +328,7 @@ struct DeliveryFormView: View {
 
             Section {
                 TextField("Drop off name or job site", text: $dropoffName)
-                AddressField(title: "Drop off address (required)", value: $dropoff)
+                AddressField(title: "Drop off address (required)", value: $dropoff) { appFilled(.dropoff) }
                 TextField("Drop off contact", text: $dropoffContact)
                     .textContentType(.name)
                 TextField("Drop off phone", text: $dropoffPhone)
@@ -355,7 +414,11 @@ struct DeliveryFormView: View {
 
             Section("Options") {
                 Toggle("Rush (pickup within 1 hour)", isOn: $rush)
-                Toggle("After hours, weekend or holiday", isOn: $afterHours)
+                // Set by hand: the app never changes it again for the date.
+                Toggle("After hours, weekend or holiday", isOn: Binding(
+                    get: { afterHours },
+                    set: { afterHours = $0; afterHoursAuto = false; afterHoursByHand = true }
+                ))
                 Stepper("Extra stops: \(extraStops)", value: $extraStops, in: 0...10)
             }
             .brandRow()
@@ -365,7 +428,7 @@ struct DeliveryFormView: View {
                     HStack {
                         Text("Miles (one way)")
                         Spacer()
-                        if calculatingMiles {
+                        if findingMiles {
                             ProgressView()
                         } else {
                             Text(miles.map { Fmt.miles($0) } ?? "—")
@@ -383,11 +446,7 @@ struct DeliveryFormView: View {
                     Text("Price")
                         .id("price")
                 } footer: {
-                    if estimate != nil {
-                        Text("Estimate, final price may vary.")
-                    } else {
-                        Text("Pick both addresses from the suggestions to see an estimate.")
-                    }
+                    priceFooter
                 }
                 .brandRow()
             }
@@ -444,6 +503,9 @@ struct DeliveryFormView: View {
         }
         .brandListBackground()
         .scrollDismissesKeyboard(.interactively)
+        // On the form only, so filling in an existing delivery's date never counts as a change.
+        .onChange(of: requestedDate) { applyWeekendRule() }
+        .onChange(of: hasDate) { applyWeekendRule() }
         .task {
             #if DEBUG
             // Screenshot mode: show the price estimate.
@@ -454,6 +516,104 @@ struct DeliveryFormView: View {
             #endif
         }
         }
+    }
+
+    /// The note under Price: what's missing for an estimate, with Try again where that can help.
+    @ViewBuilder
+    private var priceFooter: some View {
+        if estimate != nil {
+            Text("Estimate, final price may vary.")
+        } else if miles == nil {
+            if findingMiles {
+                EmptyView()
+            } else if !pickup.hasCoordinate && !dropoff.hasCoordinate {
+                Text("Pick both addresses from the suggestions to see an estimate.")
+            } else if !pickup.hasCoordinate {
+                Text("Pick the pickup address from the suggestions to see an estimate.")
+            } else if !dropoff.hasCoordinate {
+                Text("Pick the drop off address from the suggestions to see an estimate.")
+            } else if milesFailed {
+                retryNote("Couldn't work out the miles.") { milesRetry += 1 }
+                    .accessibilityIdentifier("milesFailedNote")
+            }
+        } else if rates == nil {
+            retryNote("Couldn't load prices.") { Task { await loadRates() } }
+                .disabled(loadingRates)
+                .accessibilityIdentifier("ratesFailedNote")
+        }
+    }
+
+    private func retryNote(_ text: String, action: @escaping () -> Void) -> some View {
+        HStack(spacing: 8) {
+            Text(text)
+            Button("Try again", action: action)
+                .font(.footnote.weight(.semibold))
+                .buttonStyle(.borderless)
+        }
+    }
+
+    private func loadRates() async {
+        loadingRates = true
+        defer { loadingRates = false }
+        if let loaded = try? await session.api.rates() { rates = loaded }
+    }
+
+    /// A Saturday or Sunday turns After hours on; a weekday turns it back off, but only if the app turned it
+    /// on. Never touches it once it was set by hand.
+    private func applyWeekendRule() {
+        guard !afterHoursByHand else { return }
+        let weekend = hasDate && Calendar.current.isDateInWeekend(requestedDate)
+        if weekend {
+            if !afterHours {
+                afterHours = true
+                afterHoursAuto = true
+            }
+        } else if afterHoursAuto {
+            afterHours = false
+            afterHoursAuto = false
+        }
+    }
+
+    // MARK: Pins for addresses without one
+
+    /// Looks up the pin for an address that has text but no pin (filled in by the app, or typed by hand),
+    /// with the miles spinner showing and Book off meanwhile (up to `AddressLookup.timeout`). The result is
+    /// used only if the address is still that text, no newer lookup started, and it has no pin yet, so a
+    /// suggestion picked meanwhile always wins.
+    private func lookUpPin(_ side: Side) {
+        let value = side == .pickup ? pickup : dropoff
+        let text = value.text
+        guard !value.hasCoordinate, !text.trimmed.isEmpty else { return }
+        let fill = side == .pickup ? pickupFill : dropoffFill
+        switch side {
+        case .pickup: pickupLookupText = text
+        case .dropoff: dropoffLookupText = text
+        }
+        Task {
+            let found = await AddressLookup.pinned(text)
+            switch side {
+            case .pickup:
+                guard pickupFill == fill else { return }
+                pickupLookupText = nil
+                guard let found, pickup.text == text, !pickup.hasCoordinate else { return }
+                pickup = found
+            case .dropoff:
+                guard dropoffFill == fill else { return }
+                dropoffLookupText = nil
+                guard let found, dropoff.text == text, !dropoff.hasCoordinate else { return }
+                dropoff = found
+            }
+        }
+    }
+
+    /// The app filled in the pickup (or drop off), or the person left the field with typed text and no pin:
+    /// newer than any lookup still running, then look it up.
+    private func appFilled(_ side: Side) {
+        switch side {
+        case .pickup: pickupFill += 1
+        case .dropoff: dropoffFill += 1
+        }
+        lookUpPin(side)
     }
 
     // MARK: Loading
@@ -497,6 +657,12 @@ struct DeliveryFormView: View {
                 showsPrices = isAdmin || d.pricesVisible
             }
             if let template, !isEdit { copy(from: template) }
+            // Addresses filled in as text only get their pins quietly (miles already there are kept).
+            appFilled(.pickup)
+            appFilled(.dropoff)
+            // A new booking dated a Saturday or Sunday starts with After hours on (an existing one is left
+            // as saved).
+            if !isEdit { applyWeekendRule() }
             rates = await loadedRates
             prepared = true
         } catch {
@@ -508,10 +674,15 @@ struct DeliveryFormView: View {
     /// Picking a client fills the pickup name and address from the client. Each field is only replaced
     /// if it's empty or still holds what the last picked client put there, so anything the admin typed stays.
     private func fillPickup(from client: Company) {
+        // Suggestions left open under the pickup address would cover the form; close them either way.
+        closePickupSuggestions += 1
         let nameUntouched = pickupName.trimmed.isEmpty || pickupName == autoFilledPickup?.name
         let addressUntouched = pickup.text.trimmed.isEmpty || pickup.text == autoFilledPickup?.address
         if nameUntouched { pickupName = client.name ?? "" }
-        if addressUntouched { pickup = AddressValue(text: client.address ?? "") }
+        if addressUntouched {
+            pickup = AddressValue(text: client.address ?? "")
+            appFilled(.pickup)
+        }
         autoFilledPickup = (nameUntouched ? pickupName : autoFilledPickup?.name ?? "",
                             addressUntouched ? pickup.text : autoFilledPickup?.address ?? "")
     }
@@ -615,13 +786,17 @@ struct DeliveryFormView: View {
         // Any calculation still running is out of date now: it may no longer touch the miles or spinner.
         milesGeneration += 1
         let generation = milesGeneration
-        guard pickup.hasCoordinate, dropoff.hasCoordinate else {
-            miles = nil
+        milesFailed = false
+        // When editing or booking again, both addresses as saved means the saved miles, also after picking
+        // another address and then the original one again (or when a pin was just found for one).
+        if let original, original.pickup == pickup.text, original.dropoff == dropoff.text,
+           let savedMiles = original.miles {
+            miles = savedMiles
             calculatingMiles = false
             return
         }
-        // When editing, keep the saved miles until an address changes.
-        if let original, original.pickup == pickup.text, original.dropoff == dropoff.text, miles != nil {
+        guard pickup.hasCoordinate, dropoff.hasCoordinate else {
+            miles = nil
             calculatingMiles = false
             return
         }
@@ -633,6 +808,7 @@ struct DeliveryFormView: View {
         calculatingMiles = false
         guard !Task.isCancelled else { return }
         miles = result
+        milesFailed = result == nil
     }
 
     // MARK: Submit
@@ -660,31 +836,37 @@ struct DeliveryFormView: View {
 
         if hasDate { body["requested_date"] = Fmt.ymd(requestedDate) }
 
-        let addressesChanged = original.map { $0.pickup != pickup.text || $0.dropoff != dropoff.text } ?? true
+        let pickupChanged = original.map { $0.pickup != pickup.text } ?? true
+        let dropoffChanged = original.map { $0.dropoff != dropoff.text } ?? true
+        let addressesChanged = pickupChanged || dropoffChanged
+
+        // Coordinates: whichever pair each address has, even when the other has none or the route failed.
+        // An edited address without a pin clears its old coordinates, so the old place isn't kept.
+        for (value, prefix, changed) in [(pickup, "pickup", pickupChanged), (dropoff, "dropoff", dropoffChanged)] {
+            if let lat = value.latitude, let lng = value.longitude {
+                body["\(prefix)_lat"] = lat
+                body["\(prefix)_lng"] = lng
+            } else if isEdit && changed {
+                body["\(prefix)_lat"] = NSNull()
+                body["\(prefix)_lng"] = NSNull()
+            }
+        }
+
         if !isEdit, !addressesChanged, let source = copiedMilesSource, let copied = original?.miles {
             // Book again with the same addresses: the old delivery's miles and where they came from.
             body["miles"] = copied
             body["miles_source"] = source
-            if let lat = pickup.latitude, let lng = pickup.longitude { body["pickup_lat"] = lat; body["pickup_lng"] = lng }
-            if let lat = dropoff.latitude, let lng = dropoff.longitude { body["dropoff_lat"] = lat; body["dropoff_lng"] = lng }
         } else if isEdit && !addressesChanged && original?.miles != nil {
             // Same addresses and the delivery already has miles (route or typed in by the admin):
             // leave them alone rather than replacing them with a fresh route.
-        } else if let miles,
-           let pickupLat = pickup.latitude, let pickupLng = pickup.longitude,
-           let dropoffLat = dropoff.latitude, let dropoffLng = dropoff.longitude {
-            // Both picked from suggestions: send the route miles and coordinates.
+        } else if let miles, pickup.hasCoordinate, dropoff.hasCoordinate {
+            // Both pinned: send the route miles.
             body["miles"] = miles
             body["miles_source"] = "route"
-            body["pickup_lat"] = pickupLat
-            body["pickup_lng"] = pickupLng
-            body["dropoff_lat"] = dropoffLat
-            body["dropoff_lng"] = dropoffLng
         } else if isEdit && addressesChanged {
-            // Typed by hand: clear old miles so the server doesn't price the old route.
-            for key in ["miles", "pickup_lat", "pickup_lng", "dropoff_lat", "dropoff_lng"] {
-                body[key] = NSNull()
-            }
+            // An address changed and there are no new miles: clear the old ones so the server doesn't
+            // price the old route.
+            body["miles"] = NSNull()
         }
 
         #if ADMIN
@@ -695,8 +877,22 @@ struct DeliveryFormView: View {
         return body
     }
 
-    private func submit() async {
+    /// Customer app: booking now would go without a price (no estimate), for a customer who sees prices.
+    private var wouldBookWithoutPrice: Bool {
+        #if ADMIN
+        false
+        #else
+        if case .create = mode { return showsPrices && estimate == nil }
+        return false
+        #endif
+    }
+
+    private func submit(priceConfirmed: Bool = false) async {
         guard canSubmit else { return }
+        if wouldBookWithoutPrice && !priceConfirmed {
+            confirmNoPrice = true
+            return
+        }
         saving = true
         defer { saving = false }
         do {
@@ -712,6 +908,25 @@ struct DeliveryFormView: View {
                 let delivery = try await session.api.updateDelivery(id: d.id, buildBody())
                 onSaved?(delivery)
             }
+        } catch APIError.needsCard(let message) {
+            #if ADMIN
+            errorMessage = message
+            #else
+            // The form stays as typed; after adding the card, Book delivery sends it again.
+            needsCardMessage = message
+            #endif
+        } catch {
+            errorMessage = userMessage(for: error)
+        }
+    }
+
+    /// `POST /company/card`, then the card page in Safari over the form.
+    private func openCardPage() async {
+        guard !openingCardPage else { return }
+        openingCardPage = true
+        defer { openingCardPage = false }
+        do {
+            cardPage = CardPage(url: try await session.api.companyCardPage())
         } catch {
             errorMessage = userMessage(for: error)
         }
@@ -740,6 +955,8 @@ struct DeliveryFormView: View {
                                pickedText: site.lat != nil ? site.address : nil)
         dropoffContact = site.contact ?? ""
         dropoffPhone = site.phone ?? ""
+        // A site saved without a pin gets one quietly.
+        appFilled(.dropoff)
     }
 
     /// `POST /sites` with the current drop off (the same name and address updates the saved one).
@@ -790,8 +1007,15 @@ struct DeliveryFormView: View {
         loadType = .bed
         rush = false
         afterHours = false
+        afterHoursAuto = false
+        afterHoursByHand = false
         extraStops = 0
         miles = nil
+        milesFailed = false
+        dropoffFill += 1
+        dropoffLookupText = nil
+        // Today may be a Saturday or Sunday (the date change above runs this too, but not if it's the same day).
+        applyWeekendRule()
         #if ADMIN
         if isAdminCreate { client = nil }
         #endif
