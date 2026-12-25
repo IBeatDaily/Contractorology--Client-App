@@ -164,7 +164,29 @@ final class InvoiceStore {
                 break
             }
         }
+        // What's still owed, worked out the way the portal does, so totals, reminders and the email
+        // match the queued lines and status. Left alone when there's no total.
+        if let total = Self.number(merged["total"]) {
+            let status = merged["status"] as? String
+            if status == "paid" || status == "void" {
+                merged["amount_due"] = 0.0
+            } else {
+                let paid = Self.number(merged["paid_amount"]) ?? 0
+                merged["amount_due"] = InvoiceDraft.cents(max(0, total - paid))
+            }
+        }
         return JSONData.value(Invoice.self, from: merged) ?? invoice
+    }
+
+    /// A JSON number as a Double, whether it came through as Int, Double or NSNumber. Nil for null,
+    /// missing or anything else.
+    private static func number(_ value: Any?) -> Double? {
+        switch value {
+        case let value as Double: value
+        case let value as Int: Double(value)
+        case let value as NSNumber: value.doubleValue
+        default: nil
+        }
     }
 
     // MARK: - Loading
@@ -436,7 +458,8 @@ enum OverdueReminders {
     /// The parts of an invoice a reminder needs. Rescheduling runs whenever this list changes.
     struct Item: Hashable, Sendable {
         var number: Int
-        var total: Double
+        /// What's still owed (`amount_due`), so a part paid invoice reminds about its balance.
+        var amountDue: Double
         var due: Date
     }
 
@@ -445,7 +468,7 @@ enum OverdueReminders {
     static func items(for invoices: [Invoice]) -> [Item] {
         invoices.compactMap { invoice in
             guard invoice.statusKind == .sent, let number = invoice.number, let due = invoice.dueDay else { return nil }
-            return Item(number: number, total: invoice.total ?? 0, due: due)
+            return Item(number: number, amountDue: invoice.due ?? 0, due: due)
         }
     }
 
@@ -473,7 +496,7 @@ enum OverdueReminders {
         for (item, fireDate) in upcoming {
             let content = UNMutableNotificationContent()
             content.title = "Invoice #\(item.number) is overdue"
-            content.body = "\(item.total.formatted(.currency(code: "USD"))) was due \(item.due.formatted(.dateTime.month(.abbreviated).day().year())) and isn't marked paid yet."
+            content.body = "\(item.amountDue.formatted(.currency(code: "USD"))) was due \(item.due.formatted(.dateTime.month(.abbreviated).day().year())) and isn't marked paid yet."
             content.sound = .default
             let trigger = UNCalendarNotificationTrigger(
                 dateMatching: cal.dateComponents([.year, .month, .day, .hour, .minute], from: fireDate),

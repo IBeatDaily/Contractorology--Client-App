@@ -735,12 +735,6 @@ nonisolated struct Invoice: Codable, Identifiable, Hashable, Sendable {
     var statusKind: InvoiceStatus { InvoiceStatus(rawValue: status ?? "") ?? .unknown }
     var isPayOnline: Bool { payOnline?.value ?? true }
     var numberText: String { number.map { "#\($0)" } ?? "#—" }
-
-    /// Sent and the due date (a plain YYYY-MM-DD) is before today.
-    func isPastDue(today: String) -> Bool {
-        guard statusKind == .sent, let due = dueDate, !due.isEmpty else { return false }
-        return due < today
-    }
 }
 
 nonisolated struct MileageSummary: Codable, Sendable {
@@ -1191,14 +1185,43 @@ final class APIClient {
     static let baseURL = URL(string: "https://portal.contractorology.co/api")!
 
     /// The saved login token, mirrored from the Keychain.
-    private(set) var token: String? = APIClient.startingToken()
+    private(set) var token: String?
+    /// True while the Keychain can't be read because the phone hasn't been unlocked since it restarted.
+    /// The saved login is unknown then, not missing: `reloadTokenIfLocked()` reads it again after unlock.
+    private(set) var tokenLocked = false
 
-    private static func startingToken() -> String? {
+    init() {
+        loadStartingToken()
+    }
+
+    private func loadStartingToken() {
         #if DEBUG && ADMIN
         // The demo invoice server needs a token so the outbox and invoice list run. Never saved.
-        if DemoMode.hasInvoiceServer { return "demo-token" }
+        if DemoMode.hasInvoiceServer {
+            token = "demo-token"
+            return
+        }
         #endif
-        return KeychainStore.loadToken()
+        switch KeychainStore.readToken() {
+        case .found(let saved):
+            token = saved
+            tokenLocked = false
+        case .missing:
+            token = nil
+            tokenLocked = false
+        case .locked:
+            token = nil
+            tokenLocked = true
+        }
+    }
+
+    /// Protected data became available: read the saved token that couldn't be read before. True when the
+    /// Keychain can be read now.
+    @discardableResult
+    func reloadTokenIfLocked() -> Bool {
+        guard tokenLocked else { return true }
+        loadStartingToken()
+        return !tokenLocked
     }
 
     /// Called when any request made with a token gets a 401.
@@ -1226,6 +1249,7 @@ final class APIClient {
 
     func setToken(_ token: String?) {
         self.token = token
+        tokenLocked = false
         if let token {
             KeychainStore.saveToken(token)
         } else {
@@ -1335,10 +1359,13 @@ final class APIClient {
         guard (200..<300).contains(http.statusCode) else {
             let message = (try? decoder.decode(ErrorEnvelope.self, from: data))?.error
                 ?? "Something went wrong (error \(http.statusCode)). Try again."
-            if http.statusCode == 401 && sentToken != nil {
-                // A 401 anywhere means the saved token is no good: clear it and go back to login.
-                setToken(nil)
-                onUnauthorized?()
+            if http.statusCode == 401, let sentToken {
+                // A 401 anywhere means the token sent is no good: clear it and go back to login. Only if
+                // it's still the current one, so a late answer to an old login never ends a newer one.
+                if sentToken == token {
+                    setToken(nil)
+                    onUnauthorized?()
+                }
                 throw APIError.unauthorized(message)
             }
             if http.statusCode == 401,
@@ -1395,7 +1422,9 @@ final class APIClient {
     func downloadFile(_ path: String, query: [String: String?] = [:], fallbackName: String) async throws -> URL {
         let (data, http) = try await self.data("GET", path, query: query)
         let name = Self.filename(from: http) ?? fallbackName
-        let dir = Self.downloadsFolder
+        // Each download gets its own folder, so the file keeps its name (for Share and Save) but every
+        // download has a new URL. A PDF view showing the same URL wouldn't load the new copy.
+        let dir = Self.downloadsFolder.appendingPathComponent(UUID().uuidString, isDirectory: true)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         let fileURL = dir.appendingPathComponent(name)
         try data.write(to: fileURL, options: .atomic)
@@ -1409,6 +1438,20 @@ final class APIClient {
     /// Deletes downloaded invoice PDFs, mileage CSVs and exports (on sign out).
     static func clearDownloads() {
         try? FileManager.default.removeItem(at: downloadsFolder)
+    }
+
+    /// At launch: deletes downloads more than a day old (anything still on screen is newer than that).
+    static func pruneOldDownloads(olderThan age: TimeInterval = 24 * 60 * 60) {
+        let fm = FileManager.default
+        let cutoff = Date.now.addingTimeInterval(-age)
+        guard let entries = try? fm.contentsOfDirectory(
+            at: downloadsFolder, includingPropertiesForKeys: [.contentModificationDateKey, .creationDateKey]
+        ) else { return }
+        for entry in entries {
+            let values = try? entry.resourceValues(forKeys: [.contentModificationDateKey, .creationDateKey])
+            let date = values?.contentModificationDate ?? values?.creationDate ?? .distantPast
+            if date < cutoff { try? fm.removeItem(at: entry) }
+        }
     }
 
     private static func filename(from response: HTTPURLResponse) -> String? {
@@ -1427,11 +1470,15 @@ final class APIClient {
     /// Every login carries this phone's device id and name, so the server can tell whether the device
     /// is approved for the admin account (customer logins are never affected).
     func login(email: String, password: String, code: String? = nil) async throws -> AuthResponse {
+        // Before the first unlock the saved id can't be read; a new one would make this a new device.
+        guard let deviceID = KeychainStore.deviceID() else {
+            throw APIError.network("This device is still locked. Unlock it and try again.")
+        }
         var body: JSONBody = [
             "email": email,
             "password": password,
             "client": "app",
-            "device_id": KeychainStore.deviceID(),
+            "device_id": deviceID,
             "device_name": DeviceName.loginName,
         ]
         if let code { body["code"] = code }
@@ -1910,9 +1957,14 @@ nonisolated struct MultipartForm: Sendable {
     }
 
     mutating func addFile(_ name: String, filename: String, mimeType: String, data: Data) {
+        // A quote or line break would end the header early and break the upload.
+        let safeName = filename
+            .replacingOccurrences(of: "\"", with: "'")
+            .replacingOccurrences(of: "\r", with: " ")
+            .replacingOccurrences(of: "\n", with: " ")
         var part = Data()
         part.append(Data("--\(boundary)\r\n".utf8))
-        part.append(Data("Content-Disposition: form-data; name=\"\(name)\"; filename=\"\(filename)\"\r\n".utf8))
+        part.append(Data("Content-Disposition: form-data; name=\"\(name)\"; filename=\"\(safeName)\"\r\n".utf8))
         part.append(Data("Content-Type: \(mimeType)\r\n\r\n".utf8))
         part.append(data)
         part.append(Data("\r\n".utf8))

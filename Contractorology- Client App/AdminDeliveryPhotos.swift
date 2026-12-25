@@ -181,6 +181,19 @@ final class CameraModel {
     /// Brief white flash on the preview when the shutter fires.
     private(set) var shutterBlink = false
     var flashAuto = false
+    /// "That photo didn't take" for a few seconds after a shot fails.
+    private(set) var captureFailedMessage: String?
+    private var captureFailedTask: Task<Void, Never>?
+
+    private func showCaptureFailed() {
+        captureFailedMessage = "That photo didn't take. Try again."
+        captureFailedTask?.cancel()
+        captureFailedTask = Task {
+            try? await Task.sleep(for: .seconds(4))
+            guard !Task.isCancelled else { return }
+            captureFailedMessage = nil
+        }
+    }
 
     let service = CameraService()
     /// Tracks how the phone is held so captured photos come out upright.
@@ -226,7 +239,10 @@ final class CameraModel {
 
     private func finishCapture(_ data: Data?) async {
         defer { processingCount -= 1 }
-        guard let data, let processed = await ImageProcessing.process(data) else { return }
+        guard let data, let processed = await ImageProcessing.process(data) else {
+            showCaptureFailed()
+            return
+        }
         shots.append(processed)
         lastThumbnail = UIImage(data: processed.jpeg)?.preparingThumbnail(of: CGSize(width: 160, height: 160))
     }
@@ -314,6 +330,17 @@ struct CameraCaptureView: View {
             .padding(.horizontal)
 
             Spacer()
+
+            if let message = model.captureFailedMessage {
+                Label(message, systemImage: "exclamationmark.triangle.fill")
+                    .font(.headline)
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 10)
+                    .background(Brand.danger, in: Capsule())
+                    .padding(.bottom, 8)
+                    .accessibilityIdentifier("captureFailedMessage")
+            }
 
             HStack(alignment: .center) {
                 thumbnail
@@ -479,6 +506,11 @@ final class PhotoCaptureCoordinator {
     private var afterQueued: (() -> Void)?
     /// Location lookup started while the kind is being picked, so it's usually ready by Upload.
     private var locationTask: Task<CLLocation?, Never>?
+    /// The location once that lookup has finished (nil until then, or if there's none).
+    private var stagedLocation: CLLocation?
+    private var stagedLocationDone = false
+    /// Shown in the Upload sheet when some photos couldn't be saved; they stay there to try again.
+    private(set) var saveError: String?
 
     /// "Add Photos" button: ask Camera or Photo Library.
     func start(defaultKind: PhotoKind) {
@@ -542,7 +574,18 @@ final class PhotoCaptureCoordinator {
         }
         staged = photos
         stagedAt = .now
-        locationTask = Task { await LocationProvider.shared.currentLocation() }
+        saveError = nil
+        stagedLocation = nil
+        stagedLocationDone = false
+        let lookup = Task { await LocationProvider.shared.currentLocation() }
+        locationTask = lookup
+        Task {
+            let location = await lookup.value
+            // Only for this batch (a newer one starts its own lookup).
+            guard locationTask == lookup else { return }
+            stagedLocation = location
+            stagedLocationDone = true
+        }
         Task {
             // Let the camera or picker finish closing before showing the next sheet.
             try? await Task.sleep(for: .milliseconds(450))
@@ -551,39 +594,65 @@ final class PhotoCaptureCoordinator {
     }
 
     /// Saves the staged photos to the outbox with the chosen kind, one item (and one `client_id`) per photo.
+    /// Each photo is written to disk right away, before anything waits; the location is added afterwards
+    /// if it wasn't known yet. Photos that couldn't be saved stay in the sheet so Upload can try again.
     func confirmUpload(deliveryID: String, deliveryTitle: String?) {
         let photos = staged
         let fallbackTime = stagedAt
         let chosenKind = kind
-        let continuation = afterQueued
-        staged = []
-        afterQueued = nil
-        showKindSheet = false
+        let location = stagedLocation
 
-        Task {
-            let location = await locationTask?.value
-            locationTask = nil
+        var failed: [ProcessedPhoto] = []
+        var lastError: Error?
+        var queued: [UUID] = []
+        for photo in photos {
             do {
-                for photo in photos {
-                    try Outbox.shared.enqueuePhoto(
-                        jpeg: photo.jpeg,
-                        kind: chosenKind,
-                        takenAt: photo.takenAt ?? fallbackTime,
-                        lat: location?.coordinate.latitude,
-                        lng: location?.coordinate.longitude,
-                        deliveryID: deliveryID,
-                        deliveryTitle: deliveryTitle
-                    )
-                }
-                continuation?()
+                let id = try Outbox.shared.enqueuePhoto(
+                    jpeg: photo.jpeg,
+                    kind: chosenKind,
+                    takenAt: photo.takenAt ?? fallbackTime,
+                    lat: location?.coordinate.latitude,
+                    lng: location?.coordinate.longitude,
+                    deliveryID: deliveryID,
+                    deliveryTitle: deliveryTitle
+                )
+                queued.append(id)
             } catch {
-                errorMessage = "The photos couldn't be saved on this phone: \(error.localizedDescription)"
+                failed.append(photo)
+                lastError = error
             }
+        }
+
+        if !stagedLocationDone, !queued.isEmpty, let lookup = locationTask {
+            // The location wasn't ready: add it to the photos that haven't started uploading yet.
+            Task {
+                guard let found = await lookup.value else { return }
+                Outbox.shared.addLocation(found.coordinate.latitude, found.coordinate.longitude, toPhotos: queued)
+            }
+        }
+
+        if failed.isEmpty {
+            let continuation = afterQueued
+            staged = []
+            saveError = nil
+            afterQueued = nil
+            locationTask = nil
+            showKindSheet = false
+            continuation?()
+        } else {
+            // Keep only the ones that weren't saved, with the reason, in the open sheet.
+            staged = failed
+            let count = failed.count
+            let saved = photos.count - count
+            let reason = lastError?.localizedDescription ?? "Unknown error."
+            saveError = (saved > 0 ? "\(saved) saved. " : "")
+                + "\(count) photo\(count == 1 ? "" : "s") couldn't be saved on this device: \(reason) Tap Upload to try again."
         }
     }
 
     func discardStaged() {
         staged = []
+        saveError = nil
         afterQueued = nil
         locationTask?.cancel()
         locationTask = nil
@@ -680,6 +749,14 @@ struct PhotoKindSheet: View {
                 .padding(.horizontal)
 
                 Spacer(minLength: 0)
+
+                if let saveError = coordinator.saveError {
+                    Label(saveError, systemImage: "exclamationmark.triangle.fill")
+                        .font(.footnote)
+                        .foregroundStyle(Brand.danger)
+                        .padding(.horizontal)
+                        .accessibilityIdentifier("photoSaveError")
+                }
 
                 Button {
                     onUpload()

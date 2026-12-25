@@ -298,10 +298,15 @@ struct InvoicePreviewSheet: View {
             .compactMap { $0?.nilIfBlank }
             .joined(separator: "\n")
         let due = invoice.dueDay.map { $0.formatted(.dateTime.month(.abbreviated).day().year()) } ?? ""
+        // What's still owed, which is less than the total when part has been paid.
+        let amountDue = (invoice.due ?? 0).formatted(.currency(code: "USD"))
+        let line = invoice.statusKind == .paid
+            ? "Attached is invoice #\(number)\(period). It's paid in full. The total was \((invoice.total ?? 0).formatted(.currency(code: "USD")))."
+            : "Attached is invoice #\(number)\(period). The amount due is \(amountDue), due \(due)."
         return """
         Hello,
 
-        Attached is invoice #\(number)\(period). The total is \((invoice.total ?? 0).formatted(.currency(code: "USD"))), due \(due).
+        \(line)
 
         Thank you,
         \(signature)

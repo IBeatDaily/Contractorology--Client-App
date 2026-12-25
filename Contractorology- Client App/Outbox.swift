@@ -334,6 +334,12 @@ final class Outbox {
     init(api: APIClient = .shared) {
         self.api = api
         load()
+        let center = NotificationCenter.default
+        for name in [UIApplication.protectedDataDidBecomeAvailableNotification, UIApplication.didBecomeActiveNotification] {
+            center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { self?.reloadIfUnread() }
+            }
+        }
     }
 
     // MARK: - Queries
@@ -466,6 +472,21 @@ final class Outbox {
         save()
         process()
         return true
+    }
+
+    /// Adds the location to queued photos that were saved before it was known. Photos already uploading
+    /// (or refused) are left as they are.
+    func addLocation(_ lat: Double, _ lng: Double, toPhotos ids: [UUID]) {
+        var changed = false
+        for id in ids where id != sendingID {
+            guard let index = items.firstIndex(where: { $0.id == id }), !items[index].isBlocked,
+                  case .photo(let photo) = items[index].action, photo.lat == nil, photo.lng == nil else { continue }
+            items[index].action = .photo(OutboxPhotoAction(
+                clientID: photo.clientID, kind: photo.kind, takenAt: photo.takenAt, lat: lat, lng: lng,
+                fileName: photo.fileName))
+            changed = true
+        }
+        if changed { save() }
     }
 
     /// Replaces a refused item's change with a newer one in the same place in the queue, and takes the
@@ -945,6 +966,9 @@ final class Outbox {
     }
 
     private func save() {
+        // The saved list couldn't be read yet (before the first unlock): writing now would replace
+        // everything in it. The changes stay in memory and are merged in once it can be read.
+        guard !savedListUnread else { return }
         do {
             try FileManager.default.createDirectory(at: Self.folder, withIntermediateDirectories: true)
             try JSONEncoder().encode(items).write(to: Self.listFile, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
@@ -955,10 +979,92 @@ final class Outbox {
         }
     }
 
+    /// True while `outbox.json` exists but couldn't be read (the phone hasn't been unlocked since it
+    /// restarted). Nothing is written over it until it has been read and merged.
+    private(set) var savedListUnread = false
+
+    /// One saved item, or nil if it can't be decoded (for example a kind of change from a newer version).
+    /// Lets one bad item be skipped without losing the rest of the list.
+    private struct SavedItem: Decodable {
+        let item: OutboxItem?
+
+        init(from decoder: Decoder) throws {
+            item = try? OutboxItem(from: decoder)
+        }
+    }
+
+    /// Reads `outbox.json` one item at a time. Nil when the file can't be read or isn't a list at all;
+    /// otherwise the good items and how many were skipped.
+    nonisolated static func decodeSavedItems(_ data: Data) -> (items: [OutboxItem], skipped: Int)? {
+        guard let saved = try? JSONDecoder().decode([SavedItem].self, from: data) else { return nil }
+        let good = saved.compactMap(\.item)
+        return (good, saved.count - good.count)
+    }
+
     private func load() {
-        guard let data = try? Data(contentsOf: Self.listFile),
-              let saved = try? JSONDecoder().decode([OutboxItem].self, from: data) else { return }
-        items = saved.sorted { $0.createdAt < $1.createdAt }
+        let url = Self.listFile
+        guard FileManager.default.fileExists(atPath: url.path) else {
+            savedListUnread = false
+            return
+        }
+        let data: Data
+        do {
+            data = try Data(contentsOf: url)
+        } catch {
+            if !UIApplication.shared.isProtectedDataAvailable {
+                // Before the first unlock: wait for `protectedDataDidBecomeAvailable` and load again.
+                savedListUnread = true
+                return
+            }
+            // Unreadable for another reason. Keep a copy before anything can be written over it.
+            savedListUnread = !keepCopyOfSavedList()
+            return
+        }
+        let decoded = Self.decodeSavedItems(data)
+        if decoded == nil || decoded?.skipped ?? 0 > 0 {
+            // Some (or all) of it can't be read: keep the original beside it before saving over it.
+            guard keepCopyOfSavedList() else {
+                savedListUnread = true
+                return
+            }
+            #if DEBUG
+            print("Outbox: kept a copy of outbox.json; skipped \(decoded.map { String($0.skipped) } ?? "all") item(s)")
+            #endif
+        }
+        let saved = decoded?.items ?? []
+        let wasUnread = savedListUnread
+        savedListUnread = false
+        // Anything added while the list couldn't be read is kept too (the file's copy wins for the same id).
+        let savedIDs = Set(saved.map(\.id))
+        let addedMeanwhile = items.filter { !savedIDs.contains($0.id) }
+        items = (saved + addedMeanwhile).sorted { $0.createdAt < $1.createdAt }
+        if wasUnread || decoded == nil || decoded?.skipped ?? 0 > 0 {
+            save()
+        }
+        // Loaded after launch: send what was waiting (at launch, sending starts after the login check).
+        if wasUnread { process() }
+    }
+
+    /// Copies `outbox.json` to `outbox-unreadable-<time>.json` in the same folder. False if it couldn't.
+    private func keepCopyOfSavedList() -> Bool {
+        let stamp = Date.now.formatted(.iso8601.year().month().day().time(includingFractionalSeconds: false))
+            .replacingOccurrences(of: ":", with: "")
+        let copy = Self.folder.appending(path: "outbox-unreadable-\(stamp)-\(UUID().uuidString.prefix(8)).json")
+        do {
+            try FileManager.default.copyItem(at: Self.listFile, to: copy)
+            return true
+        } catch {
+            #if DEBUG
+            print("Outbox: couldn't keep a copy of outbox.json: \(error)")
+            #endif
+            return false
+        }
+    }
+
+    /// The phone was unlocked (or the app came back): read the saved list if it couldn't be read before.
+    private func reloadIfUnread() {
+        guard savedListUnread else { return }
+        load()
     }
 
     func writeFile(_ data: Data, named name: String) throws {

@@ -210,6 +210,8 @@ No login needed. Returns `{ "rates": { zones, long_distance, load_types, addons,
 ### POST /deliveries
 Admin must include `company_id`. Body is any of the delivery text fields plus `signature_required` (bool), `load_type`, `miles`, `miles_source` (`route` or `manual`), `pickup_lat`, `pickup_lng`, `dropoff_lat`, `dropoff_lng`, `rush` (bool), `after_hours` (bool), `extra_stops` (number). `dropoff_address` is required. Returns `201 { "delivery": {...} }`.
 
+Send `client_id` (one UUID made when the form opens, kept for every try). If the same login sends it again, for example after a dropped connection, no second delivery is made: the answer is `200 { "delivery": {...}, "duplicate": true }` with the one already booked. Make a new `client_id` after a booking goes through.
+
 ### PATCH /deliveries/{id}
 Any subset of the fields above, plus (admin only) `driver_notes` and `final_price`. Returns `{ "delivery": {...} }`.
 
@@ -527,7 +529,7 @@ What the public page shows: `number`, `company_name`, `status`, `status_label`, 
 ## Website bookings
 
 ### POST /public/bookings  (no login, called by the contractorology.co booking form)
-Allowed from contractorology.co and www.contractorology.co. Fields: `company`, `name`, `phone`, `email`, `pickup`, `dropoff`, `pickup_lat`, `pickup_lng`, `dropoff_lat`, `dropoff_lng`, `load_type`, `miles`, `miles_source`, `date`, `ready_at` (like `13:30`), `rush`, `after_hours`, `extra_stop`, `description`. Limited to 6 per hour from one connection.
+Allowed from contractorology.co and www.contractorology.co. Fields: `company`, `name`, `phone`, `email`, `pickup`, `dropoff`, `pickup_lat`, `pickup_lng`, `dropoff_lat`, `dropoff_lng`, `load_type`, `miles`, `miles_source`, `date`, `ready_at` (like `13:30`), `rush`, `after_hours`, `extra_stop`, `description`, `client_id` (one ID per booking, so sending it again returns the same booking). Limited to 6 per hour from one connection.
 
 Creates a `new` delivery with `source: "website"` for a per delivery customer. A repeat customer with no portal login is matched by email, then phone; otherwise a new customer is made (payment due in 3 days, like the website says). Brandon gets the usual new delivery push and email. Returns `201 { "ok": true, "number": 1012, "track_url": "...", "estimate": 180 }`.
 

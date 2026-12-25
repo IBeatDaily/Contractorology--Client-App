@@ -202,15 +202,51 @@ struct AddressField: View {
 }
 
 enum RouteMiles {
-    /// One way driving miles between two addresses, rounded to 0.1.
-    static func drivingMiles(from: AddressValue, to: AddressValue) async -> Double? {
+    /// One way driving miles between two addresses, rounded to 0.1. Nil if there's no route, or none
+    /// within `timeout` (on a slow connection), so the form never waits on it for long.
+    static func drivingMiles(from: AddressValue, to: AddressValue, timeout: Duration = .seconds(8)) async -> Double? {
         guard let source = from.routeItem, let destination = to.routeItem else { return nil }
         let request = MKDirections.Request()
         request.source = source
         request.destination = destination
         request.transportType = .automobile
-        guard let response = try? await MKDirections(request: request).calculate(),
-              let route = response.routes.first else { return nil }
-        return (route.distance / 1609.344 * 10).rounded() / 10
+        let directions = MKDirections(request: request)
+        let miles = await firstResult(within: timeout) { () -> Double? in
+            guard let response = try? await directions.calculate(),
+                  let route = response.routes.first else { return nil }
+            return (route.distance / 1609.344 * 10).rounded() / 10
+        }
+        // Gave up (or no route): stop a request that may still be running.
+        if miles == nil { directions.cancel() }
+        return miles
+    }
+
+    /// The operation's result, or nil once `limit` has passed. Returns at the limit even if the operation
+    /// ignores cancellation; its late result is dropped.
+    static func firstResult<T>(within limit: Duration, _ operation: @escaping () async -> T?) async -> T? {
+        let gate = FirstResultGate<T>()
+        return await withCheckedContinuation { continuation in
+            gate.continuation = continuation
+            gate.work = Task { gate.finish(await operation()) }
+            gate.timer = Task {
+                try? await Task.sleep(for: limit)
+                gate.finish(nil)
+            }
+        }
+    }
+}
+
+/// Hands back whichever of the operation and the timer finishes first, exactly once.
+private final class FirstResultGate<T> {
+    var continuation: CheckedContinuation<T?, Never>?
+    var work: Task<Void, Never>?
+    var timer: Task<Void, Never>?
+
+    func finish(_ value: T?) {
+        guard let continuation else { return }
+        self.continuation = nil
+        timer?.cancel()
+        work?.cancel()
+        continuation.resume(returning: value)
     }
 }

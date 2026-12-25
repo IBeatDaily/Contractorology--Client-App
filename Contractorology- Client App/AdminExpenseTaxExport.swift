@@ -22,6 +22,13 @@ struct ExpenseTaxExportView: View {
     @State private var exportError: String?
     @State private var isDownloading = false
     @State private var mileageLoader = MileageLoader()
+    /// Expense changes still in the outbox after waiting; asks whether to export without them.
+    @State private var missingExpenseCount = 0
+    @State private var pendingCSVAction: CSVAction?
+
+    private enum CSVAction {
+        case share, save
+    }
 
     private var fromDay: String { PortalDay.string(startDate) }
     private var toDay: String { PortalDay.string(endDate) }
@@ -108,7 +115,7 @@ struct ExpenseTaxExportView: View {
                     } else {
                         Menu {
                             Button("Spreadsheet (CSV)", systemImage: "tablecells") {
-                                Task { await shareCSV() }
+                                Task { await startCSV(.share) }
                             }
                             // The PDF is drawn only when the share sheet asks for it.
                             ShareLink(
@@ -126,7 +133,7 @@ struct ExpenseTaxExportView: View {
                 ToolbarItem(placement: .confirmationAction) {
                     Menu {
                         Button("Spreadsheet (CSV)", systemImage: "tablecells") {
-                            Task { await prepareCSVExport() }
+                            Task { await startCSV(.save) }
                         }
                         Button("PDF Summary", systemImage: "doc.richtext") { preparePDFExport() }
                             .disabled(!hasContent)
@@ -156,6 +163,19 @@ struct ExpenseTaxExportView: View {
             } message: {
                 Text(exportError ?? "")
             }
+            .alert(
+                missingExpenseCount == 1
+                    ? "1 expense change hasn't reached the portal"
+                    : "\(missingExpenseCount) expense changes haven't reached the portal",
+                isPresented: Binding(get: { pendingCSVAction != nil }, set: { if !$0 { pendingCSVAction = nil } }),
+                presenting: pendingCSVAction
+            ) { action in
+                Button("Export Anyway") { Task { await runCSV(action) } }
+                Button("Cancel", role: .cancel) {}
+            } message: { _ in
+                Text("The spreadsheet comes from the portal, so \(missingExpenseCount == 1 ? "it" : "they") won't be in it. "
+                     + "Check the Outbox, or export anyway without \(missingExpenseCount == 1 ? "it" : "them").")
+            }
         }
     }
 
@@ -181,13 +201,50 @@ struct ExpenseTaxExportView: View {
 
     // MARK: CSV (from the portal)
 
+    /// Expense changes still in the outbox, which the portal's spreadsheet wouldn't include.
+    private static var waitingExpenseItems: [OutboxItem] {
+        Outbox.shared.items.filter(\.action.isExpense)
+    }
+
+    /// Sends waiting expense changes first and waits up to 20 seconds for them. Returns how many are still
+    /// waiting (0 when everything reached the portal). Stops early when none of them can go now.
+    private func waitForExpenseUploads() async -> Int {
+        Outbox.shared.resume()
+        let deadline = ContinuousClock.now + .seconds(20)
+        while ContinuousClock.now < deadline, !Task.isCancelled {
+            let waiting = Self.waitingExpenseItems
+            // Nothing left, a refused one (it won't go until it's fixed), or no connection: stop waiting.
+            if waiting.isEmpty || waiting.contains(where: \.isBlocked) || !Connectivity.shared.isOnline { break }
+            try? await Task.sleep(for: .milliseconds(500))
+        }
+        return Self.waitingExpenseItems.count
+    }
+
+    /// Spreadsheet export: first waits for waiting expenses; if any are left, asks before going on.
+    private func startCSV(_ action: CSVAction) async {
+        isDownloading = true
+        let missing = await waitForExpenseUploads()
+        isDownloading = false
+        guard missing == 0 else {
+            missingExpenseCount = missing
+            pendingCSVAction = action
+            return
+        }
+        await runCSV(action)
+    }
+
+    private func runCSV(_ action: CSVAction) async {
+        switch action {
+        case .share: await shareCSV()
+        case .save: await prepareCSVExport()
+        }
+    }
+
     /// GET /expenses/export.csv for the chosen dates and category. The spreadsheet needs the portal; offline,
     /// the PDF summary still works from the copy on the phone.
     private func downloadCSV() async -> URL? {
         isDownloading = true
         defer { isDownloading = false }
-        // Waiting expenses go first, so the spreadsheet includes them.
-        Outbox.shared.resume()
         do {
             return try await APIClient.shared.downloadFile(
                 "/expenses/export.csv",

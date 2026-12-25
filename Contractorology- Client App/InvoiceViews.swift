@@ -49,10 +49,12 @@ private struct InvoiceGroups {
                 drafts.append(invoice)
             case .sent:
                 sent.append(invoice)
-                unpaidTotal += total
+                // What's still owed: a part paid invoice counts only its balance.
+                let due = invoice.due ?? 0
+                unpaidTotal += due
                 if invoice.isOverdue {
                     overdueCount += 1
-                    overdueTotal += total
+                    overdueTotal += due
                 }
             case .paid:
                 paid.append(invoice)

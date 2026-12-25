@@ -104,6 +104,11 @@ struct DeliveryFormView: View {
     // Supporting state
     @State private var miles: Double?
     @State private var calculatingMiles = false
+    /// Bumped by each miles calculation; only the newest may set the miles or end the spinner.
+    @State private var milesGeneration = 0
+    /// Sent as `client_id` on every try of this booking, so a retry after a dropped connection returns the
+    /// delivery already made instead of a second one. A new one after a booking goes through.
+    @State private var bookingClientID = UUID()
     @State private var rates: Rates?
     @State private var showsPrices = false
     @State private var prepared = false
@@ -140,10 +145,11 @@ struct DeliveryFormView: View {
     }
 
     private var canSubmit: Bool {
+        // Not while the route is being worked out: the miles (and price) would be missing or old.
         #if ADMIN
-        !dropoff.text.trimmed.isEmpty && !saving && (!isAdminCreate || client != nil)
+        !dropoff.text.trimmed.isEmpty && !saving && !calculatingMiles && (!isAdminCreate || client != nil)
         #else
-        !dropoff.text.trimmed.isEmpty && !saving
+        !dropoff.text.trimmed.isEmpty && !saving && !calculatingMiles
         #endif
     }
 
@@ -523,7 +529,10 @@ struct DeliveryFormView: View {
                                pickedText: d.dropoffLat != nil ? d.dropoffAddress : nil)
         dropoffContact = d.dropoffContact ?? ""
         dropoffPhone = d.dropoffPhone ?? ""
-        requestedDate = Fmt.parseYMD(d.requestedDate) ?? Date()
+        // No requested date stays empty (with Set date), instead of being saved as today.
+        let savedDate = Fmt.parseYMD(d.requestedDate)
+        hasDate = savedDate != nil
+        requestedDate = savedDate ?? Date()
         requestedWindow = d.requestedWindow ?? ""
         items = d.items ?? ""
         notes = d.notes ?? ""
@@ -596,19 +605,32 @@ struct DeliveryFormView: View {
     }
     #endif
 
+    /// How long to wait for the route before giving up (no miles, no estimate; Book works again).
+    private static let milesTimeout: Duration = .seconds(8)
+
     private func updateMiles() async {
         #if DEBUG
         if DemoMode.isOn { return }
         #endif
+        // Any calculation still running is out of date now: it may no longer touch the miles or spinner.
+        milesGeneration += 1
+        let generation = milesGeneration
         guard pickup.hasCoordinate, dropoff.hasCoordinate else {
             miles = nil
+            calculatingMiles = false
             return
         }
         // When editing, keep the saved miles until an address changes.
-        if let original, original.pickup == pickup.text, original.dropoff == dropoff.text, miles != nil { return }
+        if let original, original.pickup == pickup.text, original.dropoff == dropoff.text, miles != nil {
+            calculatingMiles = false
+            return
+        }
+        // The old route's miles would price the wrong trip, so they go right away.
+        miles = nil
         calculatingMiles = true
-        defer { calculatingMiles = false }
-        let result = await RouteMiles.drivingMiles(from: pickup, to: dropoff)
+        let result = await RouteMiles.drivingMiles(from: pickup, to: dropoff, timeout: Self.milesTimeout)
+        guard generation == milesGeneration else { return }
+        calculatingMiles = false
         guard !Task.isCancelled else { return }
         miles = result
     }
@@ -668,6 +690,8 @@ struct DeliveryFormView: View {
         #if ADMIN
         if isAdminCreate, let client { body["company_id"] = client.id }
         #endif
+        // The same id on every try of this booking: a retry returns the delivery already made.
+        if !isEdit { body["client_id"] = bookingClientID.uuidString.lowercased() }
         return body
     }
 
@@ -696,6 +720,8 @@ struct DeliveryFormView: View {
     /// POST /deliveries for a new booking (customer, or the admin booking for a client).
     private func create() async throws {
         let delivery = try await session.api.createDelivery(buildBody())
+        // Booked (or found as already booked): the next booking on this form is a new one.
+        bookingClientID = UUID()
         if case .create = mode {
             RememberedPickup(name: pickupName.trimmed, address: pickup.text.trimmed,
                              contact: pickupContact.trimmed, phone: pickupPhone.trimmed,
@@ -746,6 +772,7 @@ struct DeliveryFormView: View {
     /// Clears the form for another booking, keeping the pickup.
     private func resetForm() {
         created = nil
+        bookingClientID = UUID()
         poNumber = ""
         dropoffName = ""
         dropoff = AddressValue()

@@ -35,6 +35,11 @@ nonisolated struct CustomerInvoice: Codable, Identifiable, Hashable, Sendable {
 
     var isPaid: Bool { status == "paid" }
     var isOverdue: Bool { !isPaid && overdue?.value == true }
+    /// What's left to pay on an unpaid invoice that's been paid in part. Nil otherwise.
+    var partPaidBalance: Double? {
+        guard !isPaid, let balance, let total, balance > 0.004, balance < total - 0.004 else { return nil }
+        return balance
+    }
     var title: String { number.map { "Invoice #\($0)" } ?? "Invoice" }
 }
 
@@ -184,6 +189,12 @@ private struct CustomerInvoiceRow: View {
                     }
                     if let due = Fmt.longDay(invoice.dueDate) {
                         Text("Due \(due)")
+                    }
+                    if let balance = invoice.partPaidBalance {
+                        Text("\(Fmt.money(balance)) left to pay")
+                            .fontWeight(.semibold)
+                            .foregroundStyle(invoice.isOverdue ? Brand.danger : Brand.ink)
+                            .accessibilityIdentifier("customerInvoiceBalance")
                     }
                 }
                 .font(.subheadline)

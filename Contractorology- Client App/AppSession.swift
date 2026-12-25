@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 /// Who is logged in, and which side of the app to show.
 @Observable
@@ -46,6 +47,24 @@ final class AppSession {
             self.phase = .loggedOut
             self.clearLocalData()
         }
+        // Before the first unlock after a restart the Keychain can't be read, so the saved login is
+        // unknown (not missing). Check it again as soon as it can be read. Coming back to the app checks
+        // too, in case the unlock notification was missed (it does nothing when the Keychain was readable).
+        for name in [UIApplication.protectedDataDidBecomeAvailableNotification, UIApplication.didBecomeActiveNotification] {
+            NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { self?.protectedDataBecameAvailable() }
+            }
+        }
+    }
+
+    /// The launch check in progress, so overlapping calls (the two notifications, or the root view) share
+    /// one run instead of checking the login twice at once.
+    @ObservationIgnored private var startTask: Task<Void, Never>?
+
+    /// Reads the saved login that couldn't be read while the phone was locked, then checks it.
+    private func protectedDataBecameAvailable() {
+        guard api.tokenLocked, api.reloadTokenIfLocked(), phase == .launching else { return }
+        Task { await start() }
     }
 
     var user: User? {
@@ -53,14 +72,32 @@ final class AppSession {
         return nil
     }
 
-    /// On launch: if a token exists, check it with GET /me and route by role.
+    /// On launch: if a token exists, check it with GET /me and route by role. A call made while a check is
+    /// already running waits for that one.
     func start() async {
+        if let startTask {
+            await startTask.value
+            return
+        }
+        let task = Task { await performStart() }
+        startTask = task
+        await task.value
+        startTask = nil
+    }
+
+    private func performStart() async {
         #if DEBUG
         if DemoMode.isOn {
             phase = DemoMode.screen == "login" ? .loggedOut : .loggedIn(DemoMode.user)
             return
         }
         #endif
+        if api.tokenLocked && !api.reloadTokenIfLocked() {
+            // Not logged out: the Keychain can't be read until the phone is unlocked. Stay on the splash
+            // screen; `protectedDataBecameAvailable` runs this again then.
+            phase = .launching
+            return
+        }
         guard api.token != nil else {
             phase = .loggedOut
             return

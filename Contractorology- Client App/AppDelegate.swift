@@ -32,6 +32,8 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
         _ = Connectivity.shared
         _ = Outbox.shared
         OfflineCache.prune()
+        // Invoice PDFs and exports from earlier days.
+        APIClient.pruneOldDownloads()
         return true
     }
 

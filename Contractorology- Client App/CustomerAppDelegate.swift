@@ -12,6 +12,8 @@ final class CustomerAppDelegate: NSObject, UIApplicationDelegate, UNUserNotifica
     ) -> Bool {
         // Set early so a tap that launched the app is delivered to us.
         UNUserNotificationCenter.current().delegate = self
+        // Invoice PDFs from earlier days.
+        APIClient.pruneOldDownloads()
         return true
     }
 

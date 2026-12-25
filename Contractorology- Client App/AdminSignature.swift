@@ -250,6 +250,8 @@ final class SignaturePadController {
         let format = UIGraphicsImageRendererFormat()
         format.scale = 2
         format.opaque = true
+        // Always a normal 8 bit sRGB PNG, never a 16 bit wide color one on a wide color display.
+        format.preferredRange = .standard
         return UIGraphicsImageRenderer(size: rect.size, format: format).pngData { context in
             UIColor.white.setFill()
             context.fill(CGRect(origin: .zero, size: rect.size))

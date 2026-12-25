@@ -13,6 +13,14 @@ final class ImageLoader {
 
     init() {
         cache.countLimit = 150
+        // About 150 MB of decoded pixels; each image costs its bitmap size (see `cost(of:)`).
+        cache.totalCostLimit = 150 * 1024 * 1024
+    }
+
+    /// Bytes the decoded image takes in memory (4 bytes per pixel).
+    private static func cost(of image: UIImage) -> Int {
+        if let cgImage = image.cgImage { return cgImage.bytesPerRow * cgImage.height }
+        return Int(image.size.width * image.scale * image.size.height * image.scale * 4)
     }
 
     /// Drops every cached image (on sign out).
@@ -47,7 +55,7 @@ final class ImageLoader {
         inFlight[path] = task
         defer { inFlight[path] = nil }
         let image = try await task.value
-        cache.setObject(image, forKey: path as NSString)
+        cache.setObject(image, forKey: path as NSString, cost: Self.cost(of: image))
         return image
     }
 }

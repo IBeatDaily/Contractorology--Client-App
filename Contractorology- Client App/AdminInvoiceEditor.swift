@@ -1002,6 +1002,19 @@ private struct InvoiceDayRows: View {
                                 .font(.caption)
                                 .foregroundStyle(.orange)
                         }
+                        // Typed miles are never changed on their own; offer the log's number instead.
+                        if case .confirmed(let loggedMiles) = logged, loggedMiles > 0, loggedMiles != day.miles {
+                            HStack(spacing: 8) {
+                                Text("Mileage log says \(loggedMiles) mi")
+                                    .font(.caption)
+                                    .foregroundStyle(.orange)
+                                Button("Use") { day.useLoggedMiles(loggedMiles) }
+                                    .buttonStyle(.borderless)
+                                    .font(.caption.weight(.semibold))
+                                    .accessibilityLabel("Use \(loggedMiles) miles from the mileage log")
+                                    .accessibilityIdentifier("useLoggedMilesButton")
+                            }
+                        }
                         ForEach(odometerTrips) { trip in
                             Text("Odometer \(Self.reading(trip.startOdometer)) → \(Self.reading(trip.endOdometer))")
                                 .font(.caption)

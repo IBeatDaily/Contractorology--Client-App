@@ -121,16 +121,20 @@ struct DeliveriesListView: View {
     }
 
     private func load(quiet: Bool = false) async {
+        // The filter and search this answer is for. If either changed while it loaded, it's out of date:
+        // the load for the new ones shows its own answer.
+        let key = reloadKey
         do {
             let result = try await session.api.deliveries(
                 status: DeliverySearch.status(for: filter.rawValue, search: search),
                 search: search.nilIfBlank,
                 companyId: nil
             )
+            guard key == reloadKey else { return }
             deliveries = result
             loadError = nil
         } catch {
-            guard let message = userMessage(for: error) else { return }
+            guard key == reloadKey, let message = userMessage(for: error) else { return }
             if deliveries == nil {
                 loadError = message
             } else if !quiet {

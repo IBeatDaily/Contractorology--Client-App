@@ -150,6 +150,13 @@ nonisolated struct WeeklyDay: Identifiable, Hashable, Sendable {
         if autoMiles != nil && autoMiles != value { autoMiles = nil }
     }
 
+    /// "Use" on the mileage log's number: takes it and marks it as from the log, so a later log change
+    /// updates it again.
+    mutating func useLoggedMiles(_ value: Int) {
+        miles = value
+        autoMiles = value
+    }
+
     /// Fills in the miles from the mileage log, but only when the field is empty or still shows the number
     /// the app filled in last. Miles typed by hand are never changed.
     mutating func applyLoggedMiles(_ logged: LoggedDayMiles) {
@@ -538,9 +545,10 @@ nonisolated struct InvoiceDraft: Hashable, Sendable {
         copy.periodStart = periodStart.map { PortalDay.addingDays(7, to: $0) }
         copy.periodEnd = periodEnd.map { PortalDay.addingDays(7, to: $0) }
         copy.days = sortedDays.map { day in
-            // Miles from the mileage log stay app-filled, so the new week's log replaces them.
-            WeeklyDay(date: PortalDay.addingDays(7, to: day.date), kind: day.kind, miles: day.miles,
-                      autoMiles: day.autoMiles, reference: day.reference)
+            // Last week's miles don't belong to the new week, and a copy of an invoice loaded from the
+            // portal can't tell typed miles from logged ones. Start at 0 so the new week's log fills them in.
+            WeeklyDay(date: PortalDay.addingDays(7, to: day.date), kind: day.kind, miles: 0,
+                      autoMiles: nil, reference: day.reference)
         }
         // The setup fee is paid off, so an old setup fee credit isn't carried into the new week.
         copy.adjustments = adjustments.filter { !$0.isOldSetupFeeCredit }.map {

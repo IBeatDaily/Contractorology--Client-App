@@ -14,16 +14,37 @@ enum KeychainStore {
         ]
     }
 
+    /// What reading a Keychain item found.
+    enum ReadResult {
+        case found(String)
+        /// No item (or an empty or unreadable one).
+        case missing
+        /// The Keychain can't be read yet: the phone hasn't been unlocked since it restarted. Try again
+        /// when protected data becomes available. Never treat this as logged out.
+        case locked
+    }
+
     static func loadToken() -> String? {
-        var query = baseQuery
+        if case .found(let token) = readToken() { return token }
+        return nil
+    }
+
+    static func readToken() -> ReadResult {
+        read(baseQuery) { !$0.isEmpty }
+    }
+
+    private static func read(_ base: [String: Any], isValid: (String) -> Bool) -> ReadResult {
+        var query = base
         query[kSecReturnData as String] = true
         query[kSecMatchLimit as String] = kSecMatchLimitOne
         var result: AnyObject?
-        guard SecItemCopyMatching(query as CFDictionary, &result) == errSecSuccess,
+        let status = SecItemCopyMatching(query as CFDictionary, &result)
+        if status == errSecInteractionNotAllowed { return .locked }
+        guard status == errSecSuccess,
               let data = result as? Data,
-              let token = String(data: data, encoding: .utf8),
-              !token.isEmpty else { return nil }
-        return token
+              let text = String(data: data, encoding: .utf8),
+              isValid(text) else { return .missing }
+        return .found(text)
     }
 
     static func saveToken(_ token: String) {
@@ -67,11 +88,19 @@ enum KeychainStore {
     /// This phone's id for admin device approval: two UUIDs joined without dashes, made once and kept
     /// in the Keychain on this device only (never synced, never restored to another phone). It is not
     /// deleted on logout, so an approved phone stays approved.
-    static func deviceID() -> String {
+    ///
+    /// Nil only while the Keychain is locked (the phone hasn't been unlocked since it restarted). A new id
+    /// is never made then, because the saved one may still be there.
+    static func deviceID() -> String? {
         if let cachedDeviceID { return cachedDeviceID }
-        if let saved = loadDeviceID() {
+        switch loadDeviceID() {
+        case .found(let saved):
             cachedDeviceID = saved
             return saved
+        case .locked:
+            return nil
+        case .missing:
+            break
         }
         let new = (UUID().uuidString + UUID().uuidString).replacingOccurrences(of: "-", with: "")
         var add = deviceQuery
@@ -79,31 +108,30 @@ enum KeychainStore {
         add[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
         add[kSecAttrSynchronizable as String] = false
         let status = SecItemAdd(add as CFDictionary, nil)
+        if status == errSecInteractionNotAllowed { return nil }
         if status == errSecDuplicateItem {
-            if let saved = loadDeviceID() {
+            switch loadDeviceID() {
+            case .found(let saved):
                 cachedDeviceID = saved
                 return saved
+            case .locked:
+                return nil
+            case .missing:
+                // An unreadable leftover item: replace it with the new id.
+                let update: [String: Any] = [
+                    kSecValueData as String: Data(new.utf8),
+                    kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
+                ]
+                if SecItemUpdate(deviceQuery as CFDictionary, update as CFDictionary) == errSecInteractionNotAllowed {
+                    return nil
+                }
             }
-            // An unreadable leftover item: replace it with the new id.
-            let update: [String: Any] = [
-                kSecValueData as String: Data(new.utf8),
-                kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
-            ]
-            SecItemUpdate(deviceQuery as CFDictionary, update as CFDictionary)
         }
         cachedDeviceID = new
         return new
     }
 
-    private static func loadDeviceID() -> String? {
-        var query = deviceQuery
-        query[kSecReturnData as String] = true
-        query[kSecMatchLimit as String] = kSecMatchLimitOne
-        var result: AnyObject?
-        guard SecItemCopyMatching(query as CFDictionary, &result) == errSecSuccess,
-              let data = result as? Data,
-              let id = String(data: data, encoding: .utf8),
-              id.count >= 16 else { return nil }
-        return id
+    private static func loadDeviceID() -> ReadResult {
+        read(deviceQuery) { $0.count >= 16 }
     }
 }

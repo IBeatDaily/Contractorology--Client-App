@@ -166,7 +166,7 @@ All API models are in `APIClient.swift`. They are `Codable` structs decoded with
 
 ### 4.7 Invoices, mileage, backups (admin)
 
-- `Invoice`: `id`, `number?`, `kind?` (`delivery`/`weekly`/`manual`), `status?`, `companyId?`, `deliveryId?`, `billToName?`, `billToAttn?`, `billToAddress?`, `billToEmail?`, `invoiceDate?`, `periodStart?`, `periodEnd?`, `dueDate?`, `extraColLabel?`, `lines: [InvoiceLine]?`, `subtotal?`, `credits?`, `total?`, `summary?`, `footer?`, `notes?`, `needsPrice?`, `sentAt?`, `sentTo?`, `paidAt?`, `paidAmount?`, `voidedAt?`, `source?`, `pdfUrl?`, `filename?`, `createdAt?`, `updatedAt?`. Computed: `statusKind`, `numberText`, `isPastDue(today:)`.
+- `Invoice`: `id`, `number?`, `kind?` (`delivery`/`weekly`/`manual`), `status?`, `companyId?`, `deliveryId?`, `billToName?`, `billToAttn?`, `billToAddress?`, `billToEmail?`, `invoiceDate?`, `periodStart?`, `periodEnd?`, `dueDate?`, `extraColLabel?`, `lines: [InvoiceLine]?`, `subtotal?`, `credits?`, `total?`, `summary?`, `footer?`, `notes?`, `needsPrice?`, `sentAt?`, `sentTo?`, `paidAt?`, `paidAmount?`, `voidedAt?`, `source?`, `pdfUrl?`, `filename?`, `createdAt?`, `updatedAt?`. Computed: `statusKind`, `numberText`.
 - `InvoiceLine`: `date?`, `description?`, `miles?`, `extra?`, `amount?`.
 - `MileageSummary`: `from?`, `to?`, `totalMiles?`, `days?`, `byMonth: [String: Double]?`. (The server also returns `trips`, which are not decoded.)
 - `Backup`: `date` (the `id`), `bytes?`, `savedAt?`, `counts: [String: Double]?`. `BackupList`: `backups?`, `keepDays?`.
@@ -507,11 +507,10 @@ Everything else is **hard-coded**. There is no `.xcconfig`, no build-configurati
 8. **Route miles depend on MapKit's routing.** Miles are sent as `miles_source: "route"` only when **both** addresses were picked from suggestions. A typed address sends no miles, so the customer sees no estimate. Editing a picked address by hand clears its coordinates (`AddressField.onChange`). `AddressValue` uses `MKPlacemark` and `MKMapItem.placemark`, which may produce deprecation warnings on newer SDKs.
 9. **Customer filter on Invoices does client-side matching.** `InvoicesView.load()` makes two requests: invoices linked by `company_id`, and *all* invoices in that status, keeping unlinked ones whose `bill_to_name` exactly matches the client name (ignoring case). The second request is capped by the server's default `limit` of 200, so older unlinked invoices can be missed. Invoice search only filters the loaded list.
 10. **The admin "New" badge only updates when the Deliveries tab loads or refreshes.** It doesn't update in the background or from other tabs.
-11. **Past due uses device dates.** `Invoice.isPastDue` compares the plain `due_date` string with `Fmt.today` in the device's time zone, while the server works in Pacific time. A device in another time zone can disagree near midnight.
-12. **Mark paid date.** The `paid_at` date sent by `MarkPaidView` is the picked day with the *current* time of day, as ISO 8601 UTC. It is fine for display, but it is not midnight.
-13. **Admin status changes send no extra data.** They never send `lat`, `lng`, `at` or `received_by`. That is intentional (the driver app owns those), but a delivery marked delivered from this app has no receiver or signature.
-14. **Account deletion fallback.** It relies on the server returning `404` or `405` when `DELETE /me` isn't supported. Any other error just shows the error text.
-15. **Invite code parsing is loose.** `extractInviteCode` accepts 4 to 20 letters and digits; real codes have 8 characters. A pasted link that doesn't contain `code=` is rejected because it contains `/`.
-16. **Temporary files.** Downloads go in `tmp/`, which iOS can delete at any time. If a shared PDF or CSV is gone, the user has to tap again. That is harmless, but don't rely on those files.
-17. **No tests.** There are no unit or UI test targets in the project.
-18. **`API.md` is the contract.** Models are intentionally lenient (optional fields, string statuses, `FlexBool`). Keep that leniency when merging, because the same portal serves several apps and adds fields over time.
+11. **Mark paid date.** The `paid_at` date sent by `MarkPaidView` is the picked day with the *current* time of day, as ISO 8601 UTC. It is fine for display, but it is not midnight.
+12. **Admin status changes send no extra data.** They never send `lat`, `lng`, `at` or `received_by`. That is intentional (the driver app owns those), but a delivery marked delivered from this app has no receiver or signature.
+13. **Account deletion fallback.** It relies on the server returning `404` or `405` when `DELETE /me` isn't supported. Any other error just shows the error text.
+14. **Invite code parsing is loose.** `extractInviteCode` accepts 4 to 20 letters and digits; real codes have 8 characters. A pasted link that doesn't contain `code=` is rejected because it contains `/`.
+15. **Temporary files.** Downloads go in `tmp/`, which iOS can delete at any time. If a shared PDF or CSV is gone, the user has to tap again. That is harmless, but don't rely on those files.
+16. **No tests.** There are no unit or UI test targets in the project.
+17. **`API.md` is the contract.** Models are intentionally lenient (optional fields, string statuses, `FlexBool`). Keep that leniency when merging, because the same portal serves several apps and adds fields over time.
